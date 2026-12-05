@@ -464,6 +464,8 @@ Levels are set on Reason's channel meter, a VU meter read with 0 VU at -12 dBFS 
 
 ## Build
 
+Building Aculele requires read access to the private `protocodus/dsp-shared-lib` repository. CI checks out the pinned library with the read-only `DSP_SUBMODULES_READ_TOKEN` Actions secret.
+
 ```sh
 git submodule update --init --recursive
 cmake -S . -B build-dsp -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON

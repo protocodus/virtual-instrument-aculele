@@ -22,6 +22,7 @@ jobs:
         with:
           persist-credentials: false
           submodules: recursive
+          token: ${{ secrets.DSP_SUBMODULES_READ_TOKEN }}
 
       - name: Install Ninja
         run: |
@@ -73,6 +74,7 @@ jobs:
         with:
           persist-credentials: false
           submodules: recursive
+          token: ${{ secrets.DSP_SUBMODULES_READ_TOKEN }}
 
       - name: Configure, build and run the unit tier
         run: |
@@ -88,6 +90,7 @@ jobs:
         with:
           persist-credentials: false
           submodules: recursive
+          token: ${{ secrets.DSP_SUBMODULES_READ_TOKEN }}
 
       - name: Configure
         run: |
@@ -110,6 +113,7 @@ jobs:
         with:
           persist-credentials: false
           submodules: recursive
+          token: ${{ secrets.DSP_SUBMODULES_READ_TOKEN }}
 
       # Clang's sanitizer and libFuzzer runtimes ship in libclang-rt-18-dev.
       - name: Install Ninja and Clang's runtimes

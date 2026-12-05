@@ -465,6 +465,7 @@ Levels are set on Reason's channel meter, a VU meter read with 0 VU at -12 dBFS 
 ## Build
 
 ```sh
+git submodule update --init --recursive
 cmake -S . -B build-dsp -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
 cmake --build build-dsp
 ctest --test-dir build-dsp -L '^(unit|audio|perf)$' --output-on-failure

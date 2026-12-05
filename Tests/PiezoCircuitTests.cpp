@@ -4,6 +4,7 @@
 // mechanical transfer test checks Aculele's own saddle and bridge conductance. Checks DC, loaded AC,
 // physical volts/headroom, nonlinear harmonics, aliasing, overload recovery,
 // exact silence, reset and the seven-sample observation latency.
+#include "../External/ProtocodusDSP/Tests/PiezoPreampTestAccess.h"
 #include "DSP/AculeleEngine.h"
 #include "DSP/AculelePerformer.h"
 
@@ -29,12 +30,13 @@ namespace aculele
 {
 struct AculeleEngineTestAccess
 {
+    using Preamp = protocodus::dsp::circuits::PiezoPreampTestAccess;
     using Design = AculeleEngine::PiezoDesign;
     // One element-force sample; DI volts after the seven-sample latency.
     static double volts(AculeleEngine& engine, double newtons)
     {
         engine.renderPiezo(static_cast<float>(newtons / engine.piezoNewtonsPerUnit_));
-        return engine.piezoOutputVolts_;
+        return engine.piezoPreamp_.OutputVolts();
     }
     static double chain(AculeleEngine& engine, double force) { return engine.renderPiezo(static_cast<float>(force / engine.piezoNewtonsPerUnit_)); }
     static void bypassSaddle(AculeleEngine& engine)
@@ -62,7 +64,7 @@ struct AculeleEngineTestAccess
     }
     static double midband(const AculeleEngine& engine)
     {
-        return Design::voltsPerNewton * engine.piezoMidbandGain_;
+        return Design::voltsPerNewton * engine.piezoPreamp_.MidbandGain();
     }
     static double normalization(const AculeleEngine& engine)
     {
@@ -77,16 +79,11 @@ struct AculeleEngineTestAccess
     // output) and U1B's clipped output seven samples back.
     static std::array<double, 4> slowStates(const AculeleEngine& engine)
     {
-        return { engine.piezoC3_, engine.piezoC4_, engine.piezoC5_, engine.piezoLastStage_ };
+        return Preamp::SlowStates(engine.piezoPreamp_);
     }
     static std::vector<double> state(const AculeleEngine& engine)
     {
-        std::vector<double> all { engine.piezoFrontW_, engine.piezoFrontC2_,
-            engine.piezoLastOpen_, engine.piezoLastClamp_, engine.piezoC3_,
-            engine.piezoC4_, engine.piezoC5_, engine.piezoLastBuffer_,
-            engine.piezoLastStage_, engine.piezoOutputVolts_ };
-        all.insert(all.end(), engine.piezoDrive_.begin(), engine.piezoDrive_.end());
-        all.insert(all.end(), engine.piezoStage_.begin(), engine.piezoStage_.end());
+        auto all = Preamp::States(engine.piezoPreamp_);
         return all;
     }
 };

@@ -16,6 +16,42 @@
 #include <cstring>
 #include <memory>
 
+namespace
+{
+template <typename T>
+bool finite(T value) { return std::isfinite(value); }
+
+template <typename T, std::size_t N>
+bool finite(const std::array<T, N>& values)
+{
+    for (const auto& value : values)
+        if (!finite(value))
+            return false;
+    return true;
+}
+} // namespace
+
+namespace protocodus::dsp::reverbs
+{
+struct AcousticCaptureRoomTestAccess
+{
+    static bool stateFinite(const AcousticCaptureRoom& room)
+    {
+        return finite(room.lines) && finite(room.absorptionState)
+            && finite(room.early) && finite(room.diffusers)
+            && finite(room.sideHighpassState) && finite(room.inputState)
+            && finite(room.earlyLeft) && finite(room.earlyRight)
+            && finite(room.currentLeft) && finite(room.currentRight);
+    }
+
+    static bool excited(const AcousticCaptureRoom& room)
+    {
+        return room.active && (room.inputState != 0.0f || room.currentLeft != 0.0f
+                               || room.currentRight != 0.0f);
+    }
+};
+} // namespace protocodus::dsp::reverbs
+
 namespace aculele
 {
 struct AculeleEngineTestAccess
@@ -32,18 +68,6 @@ struct AculeleEngineTestAccess
         AculeleEngine::BodyOutput output { left, right, 0.0f };
         filter.render(output);
         return { output.left, output.right };
-    }
-
-    template <typename T>
-    static bool finite(T value) { return std::isfinite(value); }
-
-    template <typename T, std::size_t N>
-    static bool finite(const std::array<T, N>& values)
-    {
-        for (const auto& value : values)
-            if (!finite(value))
-                return false;
-        return true;
     }
 
     static bool captureFinite(const CaptureFilter& filter)
@@ -67,21 +91,15 @@ struct AculeleEngineTestAccess
     static bool roomFinite(const AculeleEngine& engine)
     {
         const auto& room = engine.room_;
-        return finite(room.lines) && finite(room.absorptionState)
-            && finite(room.early) && finite(room.diffusers)
+        return protocodus::dsp::reverbs::AcousticCaptureRoomTestAccess::stateFinite(room)
             && finite(room.converterInput) && finite(room.converterLeft)
-            && finite(room.converterRight) && finite(room.sideHighpassState)
-            && finite(room.inputState) && finite(room.earlyLeft) && finite(room.earlyRight)
-            && finite(room.accumulator) && finite(room.previousLeft)
-            && finite(room.previousRight) && finite(room.currentLeft)
-            && finite(room.currentRight);
+            && finite(room.converterRight) && finite(room.accumulator)
+            && finite(room.previousLeft) && finite(room.previousRight);
     }
 
     static bool roomExcited(const AculeleEngine& engine)
     {
-        const auto& room = engine.room_;
-        return room.active && (room.inputState != 0.0f || room.currentLeft != 0.0f
-                               || room.currentRight != 0.0f);
+        return protocodus::dsp::reverbs::AcousticCaptureRoomTestAccess::excited(engine.room_);
     }
 };
 } // namespace aculele
@@ -132,7 +150,7 @@ void checkImpulse(Access::CaptureFilter filter, double rate, int shape)
     {
         last = Access::render(filter, sample == 0 ? 1.0f : 0.0f,
                              sample == 0 ? -0.25f : 0.0f);
-        expect(Access::finite(last) && Access::captureFinite(filter),
+        expect(finite(last) && Access::captureFinite(filter),
                "capture impulse produced nonfinite output/history", rate, shape, sample);
         // The state floor independently clears each channel near 1e-30.
         expect(std::abs(last[1] + 0.25f * last[0]) < 1.0e-25f,
@@ -174,7 +192,7 @@ void checkCoefficients()
             {
                 const auto& c = filter.coefficients[section];
                 const auto index = static_cast<int>(section);
-                expect(Access::finite(c), "nonfinite capture coefficients", rate, shape, index);
+                expect(finite(c), "nonfinite capture coefficients", rate, shape, index);
                 // All three strict second-order Jury conditions are needed;
                 // finite frequency response alone cannot detect an unstable shelf.
                 expect(1.0 + c[3] + c[4] > 0.0 && 1.0 - c[3] + c[4] > 0.0

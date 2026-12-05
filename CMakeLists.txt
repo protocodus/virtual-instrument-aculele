@@ -30,6 +30,7 @@ endif()
 
 include(CTest)
 find_package(Threads REQUIRED)
+add_subdirectory(External/ProtocodusDSP)
 
 set(ACULELE_DSP_SOURCES
     Source/DSP/AculeleEngine.cpp
@@ -41,6 +42,7 @@ add_library(AculeleDSP STATIC
     Source/DSP/AculelePerformer.h
     Source/DSP/AculelePresets.h)
 target_include_directories(AculeleDSP PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/Source")
+target_link_libraries(AculeleDSP PUBLIC Protocodus::DSP)
 target_compile_features(AculeleDSP PUBLIC cxx_std_20)
 set_target_properties(AculeleDSP PROPERTIES POSITION_INDEPENDENT_CODE ON)
 if(MSVC)
@@ -56,6 +58,7 @@ endif()
 if(NOT MSVC)
     add_library(AculeleDSPCxx17 OBJECT ${ACULELE_DSP_SOURCES})
     target_include_directories(AculeleDSPCxx17 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/Source")
+    target_link_libraries(AculeleDSPCxx17 PUBLIC Protocodus::DSP)
     set_target_properties(AculeleDSPCxx17 PROPERTIES
         CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
     target_compile_options(AculeleDSPCxx17 PRIVATE -Wall -Wextra -Werror)
@@ -158,6 +161,7 @@ if(BUILD_TESTING)
     # Includes the engine recurrence directly to inspect inline state handovers.
     add_executable(AculeleDispersionStateTests Tests/DispersionStateTests.cpp)
     target_include_directories(AculeleDispersionStateTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/Source")
+    target_link_libraries(AculeleDispersionStateTests PRIVATE Protocodus::DSP)
     target_compile_features(AculeleDispersionStateTests PRIVATE cxx_std_17)
     add_test(NAME Aculele.DispersionState COMMAND AculeleDispersionStateTests)
 
@@ -265,6 +269,7 @@ if(BUILD_TESTING)
         endif()
         add_executable(AculeleDspFuzz Tests/DspFuzz.cpp ${ACULELE_DSP_SOURCES})
         target_include_directories(AculeleDspFuzz PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/Source")
+        target_link_libraries(AculeleDspFuzz PRIVATE Protocodus::DSP)
         target_compile_options(AculeleDspFuzz PRIVATE
             -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
         target_link_options(AculeleDspFuzz PRIVATE -fsanitize=fuzzer,address,undefined)

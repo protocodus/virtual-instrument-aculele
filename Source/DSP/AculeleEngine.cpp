@@ -14,7 +14,6 @@
 #include "MicrophoneBalanceData.h"
 #include "StudioCaptureData.h"
 #include "StudioCaptureLoudnessData.h"
-#include "PiezoBlampTable.h"
 #include "PlayerBodyLoading.h"
 
 // 1 restores Acustra's guitar capture contour (guitarCaptureContour below).
@@ -5193,94 +5192,9 @@ void AculeleEngine::prepare(double sampleRate, int)
     inverseSampleRateRatio_ = 48000.0f / static_cast<float>(sampleRate_);
     releaseStepPole_ = static_cast<float>(std::exp(-1.0 / (0.010 * sampleRate_)));
     releaseStepSamples_ = static_cast<int>(std::ceil(0.4 * sampleRate_));
-    // The piezo chain (renderPiezo; PiezoDesign has the parts and their
-    // sources, Tools/PiezoReference.py simulates the same circuit).
-    {
-        using D = PiezoDesign;
-        preparePiezoSaddleBank();
-        // The input section as deviations from its operating point. The jack
-        // node carries only capacitors, so its charge stays where it was and
-        // V_J = (Cp V_oc + C1 V_IN) / (Cs + C1); the IN node then sees C1 in
-        // series with the jack's shunt, beside its own capacitance to ground.
-        // With w = V_IN - kin V_oc, V_B from its KCL and U1A's output at
-        // V_IN + e (e is nonzero only while its input range stops it):
-        //   w'    = -(V_IN - V_B) / (R3 Ceq)
-        //   V_C2' = (V_B - V_C2 - O1) / (R4 C2)
-        const double shunt = D::elementCapacitance + D::cableCapacitance
-            + D::strayCapacitance;
-        const double atInput = D::inputCapacitance + D::strayCapacitance;
-        const double total = shunt + D::c1;
-        const double series = D::c1 * shunt + atInput * total;
-        piezoInputShare_ = D::c1 * D::elementCapacitance / series;
-        piezoJackElement_ = D::elementCapacitance / total;
-        piezoJackInput_ = D::c1 / total;
-        const double inputCapacitance = series / total;
-        piezoDiodeScale_ = inputCapacitance * sampleRate_ / D::diodeSaturation;
-        // The diodes' dump z over one sample at a drive x past U1A's range:
-        // Ceq fs z / IS = e^((x - z) / N Vt) - 1, zero at zero, by bisection
-        // (z lies in [0, x], the right side falling in z) and Newton; and
-        // its slope dz/dx = (Kz + 1) / (N Vt K + Kz + 1), K = Ceq fs / IS.
-        // Cubic Hermite between the points is within 5 nV of the solution.
-        for (std::size_t point = 0; point < piezoDiodeDump_.size(); ++point)
-        {
-            const double drive = piezoDiodeStep * static_cast<double>(point);
-            double low = 0.0, high = drive;
-            for (int step = 0; step < 200 && high - low > 1.0e-15; ++step)
-            {
-                const double middle = 0.5 * (low + high);
-                const double balance = piezoDiodeScale_ * middle
-                    - std::expm1((drive - middle) / D::diodeThermalVoltage);
-                (balance > 0.0 ? high : low) = middle;
-            }
-            const double dump = 0.5 * (low + high);
-            piezoDiodeDump_[point] = dump;
-            piezoDiodeSlope_[point] = (piezoDiodeScale_ * dump + 1.0)
-                / (D::diodeThermalVoltage * piezoDiodeScale_ + piezoDiodeScale_ * dump + 1.0);
-        }
-        const double bias = D::r1 * D::r2 / (D::r1 + D::r2);
-        const double node = 1.0 / D::r3 + 1.0 / D::r4 + 1.0 / bias;
-        const double share = 1.0 / (bias * node);
-        const double back = 1.0 / (D::r4 * node);
-        const double inputRate = 1.0 / (D::r3 * inputCapacitance);
-        const double bootstrapRate = 1.0 / (D::r4 * D::c2);
-        const double a00 = -share * inputRate, a01 = back * inputRate;
-        const double a10 = -share * bootstrapRate, a11 = (back - 1.0) * bootstrapRate;
-        const double bv0 = a00 * piezoInputShare_, bv1 = a10 * piezoInputShare_;
-        const double be0 = a01, be1 = a11;
-        // Trapezoidal: x[n] = (I - hA)^-1 ((I + hA) x[n-1] + h B (u[n] + u[n-1])).
-        const double h = 0.5 / sampleRate_;
-        const double m00 = 1.0 - h * a11, m01 = h * a01;
-        const double m10 = h * a10, m11 = 1.0 - h * a00;
-        const double determinant = m11 * m00 - m01 * m10;
-        const auto solve = [&] (double v0, double v1, double& out0, double& out1)
-        {
-            out0 = (m00 * v0 + m01 * v1) / determinant;
-            out1 = (m10 * v0 + m11 * v1) / determinant;
-        };
-        solve(1.0 + h * a00, h * a10, piezoFrontA00_, piezoFrontA10_);
-        solve(h * a01, 1.0 + h * a11, piezoFrontA01_, piezoFrontA11_);
-        solve(h * bv0, h * bv1, piezoFrontB0_, piezoFrontB1_);
-        solve(h * be0, h * be1, piezoFrontE0_, piezoFrontE1_);
-        // C3 into R5 || R6; C4 always sees U1B's output through R7 + R8
-        // (R8 alone while U1B follows its input, since then N = Y and
-        // O2 - V_C4 = (1 + R7/R8)(Y - V_C4)); C5 into R9 and the pot || DI.
-        const auto onePole = [h] (double timeConstant, double& pole, double& gain)
-        {
-            const double k = h / timeConstant;
-            pole = (1.0 - k) / (1.0 + k);
-            gain = k / (1.0 + k);
-        };
-        const double load = D::volume * D::diInput / (D::volume + D::diInput);
-        onePole(D::r5 * D::r6 / (D::r5 + D::r6) * D::c3, piezoC3Pole_, piezoC3Gain_);
-        onePole((D::r7 + D::r8) * D::c4, piezoC4Pole_, piezoC4Gain_);
-        onePole((D::r9 + load) * D::c5, piezoC5Pole_, piezoC5Gain_);
-        // The mid-band gain from the element's open-circuit voltage to the
-        // DI, which the level match divides out with the element's
-        // sensitivity: an engine force unit through the flat band leaves at
-        // the trim alone, as the microphones' reference does.
-        piezoMidbandGain_ = piezoInputShare_ * (1.0 + D::r7 / D::r8) * load / (D::r9 + load);
-        configurePiezoUnit();
-    }
+    preparePiezoSaddleBank();
+    piezoPreamp_.Prepare(sampleRate_);
+    configurePiezoUnit();
     piezoStringWeights_ = PiezoDesign::stringWeights;
     delaySmoothing_ = 1.0f - std::exp(-1.0f
         / (0.006f * static_cast<float>(sampleRate_)));
@@ -15687,14 +15601,7 @@ void AculeleEngine::resetPiezo() noexcept
     piezoSaddleInput_.fill(0.0f);
     piezoTransport_ = 0.0f;
     piezoSaddleOutput_.fill(0.0f);
-    piezoFrontW_ = piezoFrontC2_ = 0.0;
-    piezoLastOpen_ = piezoLastClamp_ = 0.0;
-    piezoC3_ = piezoC4_ = piezoC5_ = 0.0;
-    piezoLastBuffer_ = piezoLastStage_ = 0.0;
-    piezoDrive_.fill(0.0);
-    piezoStage_.fill(0.0);
-    piezoOutputVolts_ = 0.0;
-    lastPiezoOpen_ = lastPiezoVoltage_ = lastPiezoInput_ = lastPiezoDrive_ = 0.0f;
+    piezoPreamp_.Reset();
     piezoSilent_ = true;
 }
 
@@ -15727,67 +15634,9 @@ void AculeleEngine::configurePiezoUnit() noexcept
     // saddle sums, which after a release keep it near 1e-15 forever.
     piezoForceFloor_ = static_cast<float>(5.0e-12 / piezoNewtonsPerUnit_);
     piezoSaddleFloor_ = static_cast<float>(5.0e-8 / piezoNewtonsPerUnit_);
-    if (piezoMidbandGain_ > 0.0)
+    if (piezoPreamp_.MidbandGain() > 0.0)
         piezoOutputScale_ = 1.0 / (D::voltsPerNewton * piezoNewtonsPerUnit_
-                                   * piezoMidbandGain_);
-}
-
-ACULELE_NOINLINE double AculeleEngine::piezoDiodeDump(double excess) const noexcept
-{
-    using D = PiezoDesign;
-    constexpr double top = piezoDiodeStep * (piezoDiodePoints - 1);
-    if (excess < top)
-    {
-        // Cubic Hermite between the table's points, its slopes exact.
-        const double position = excess / piezoDiodeStep;
-        const auto point = static_cast<std::size_t>(position);
-        const double t = position - static_cast<double>(point);
-        const double t2 = t * t, t3 = t2 * t;
-        return (2.0 * t3 - 3.0 * t2 + 1.0) * piezoDiodeDump_[point]
-            + (t3 - 2.0 * t2 + t) * piezoDiodeStep * piezoDiodeSlope_[point]
-            + (3.0 * t2 - 2.0 * t3) * piezoDiodeDump_[point + 1]
-            + (t3 - t2) * piezoDiodeStep * piezoDiodeSlope_[point + 1];
-    }
-    // Past 8 V the diode voltage is a slowly growing logarithm:
-    // z = x - N Vt ln(1 + Ceq fs z / IS), by two fixed-point steps.
-    double dump = excess;
-    for (int step = 0; step < 3; ++step)
-        dump = excess - D::diodeThermalVoltage * std::log1p(piezoDiodeScale_ * dump);
-    return dump;
-}
-
-ACULELE_NOINLINE void AculeleEngine::piezoClipCorner(double rail) noexcept
-{
-    auto& u = piezoDrive_;
-    auto& stage = piezoStage_;
-    const double before = u[1] - rail, after = u[2] - rail;
-    // The corner lies between samples n - 2 and n - 1, on the cubic
-    // through the four drives about u[1], relative to the rail.
-    const double p0 = u[0] - rail, p3 = u[3] - rail;
-    const double c1 = -p0 / 3.0 - before / 2.0 + after - p3 / 6.0;
-    const double c2 = 0.5 * p0 - before + 0.5 * after;
-    const double c3 = -p0 / 6.0 + before / 2.0 - after / 2.0 + p3 / 6.0;
-    double d = before / (before - after);
-    for (int step = 0; step < 2; ++step)
-    {
-        const double value = before + d * (c1 + d * (c2 + d * c3));
-        const double slope = c1 + d * (2.0 * c2 + 3.0 * d * c3);
-        if (slope != 0.0)
-            d -= value / slope;
-        d = d < 0.0 ? 0.0 : (d > 0.999999 ? 0.999999 : d);
-    }
-    const double slope = c1 + d * (2.0 * c2 + 3.0 * d * c3);
-    const bool entering = rail > 0.0 ? after > 0.0 : after < 0.0;
-    const double change = entering ? -slope : slope;
-    // The residual at samples n - 7 .. n + 4, between two of the table's
-    // 129 fractional positions.
-    const double position = d * piezoBlampPhases;
-    const auto row = static_cast<std::size_t>(position);
-    const double share = position - static_cast<double>(row);
-    const auto& lower = piezoBlampTable[row];
-    const auto& upper = piezoBlampTable[row + 1];
-    for (std::size_t m = 0; m < stage.size(); ++m)
-        stage[m] += change * (lower[m] + share * (upper[m] - lower[m]));
+                                   * piezoPreamp_.MidbandGain());
 }
 
 float AculeleEngine::renderPiezo(float force) noexcept
@@ -15830,91 +15679,7 @@ float AculeleEngine::renderPiezo(float force) noexcept
     y[0] = pressed;
     // 2. The element's open-circuit voltage.
     const double open = D::voltsPerNewton * piezoNewtonsPerUnit_ * static_cast<double>(pressed);
-    // 3. The input section (trapezoidal; U1A's output stopping at its input
-    // range enters a sample late, through C2's bootstrap, 0.13 s).
-    const double drive = open + piezoLastOpen_;
-    const double clampSum = 2.0 * piezoLastClamp_;
-    const double w = piezoFrontA00_ * piezoFrontW_ + piezoFrontA01_ * piezoFrontC2_
-        + piezoFrontB0_ * drive + piezoFrontE0_ * clampSum;
-    piezoFrontC2_ = piezoFrontA10_ * piezoFrontW_ + piezoFrontA11_ * piezoFrontC2_
-        + piezoFrontB1_ * drive + piezoFrontE1_ * clampSum;
-    piezoFrontW_ = w;
-    double bufferInput = w + piezoInputShare_ * open;
-    const double freeInput = bufferInput;
-    // Past U1A's input range its output stops at the limit and D1/D2 see
-    // the rest: they conduct as Shockley diodes, taking from the IN node,
-    // over one sample, the charge Ceq z that brings the diode's voltage
-    // x - z to what that current needs (backward Euler), tabulated in
-    // prepare() (piezoDiodeDump_). C1 keeps the charge it gave up: the bias
-    // shift a hard overload leaves, recovering over the input network's
-    // 1 Hz modes. For a sine none of this runs below 1.9 dB over U1B's
-    // positive swing or 0.35 dB over its negative one (U1B's gain of 1.62);
-    // The reference strums originally stayed below it. At extreme bridge
-    // position, maximum velocity and softer Touch, coherent string forces
-    // can briefly reach it; retain the modeled circuit's physical overload.
-    // CaptureTests distinguishes this from isolated U1B aliasing.
-    const double excess = exact::abs(bufferInput) - D::commonModeLimit;
-    if (excess > 0.0)
-    {
-        const double dump = piezoDiodeDump(excess);
-        const double sign = bufferInput > 0.0 ? 1.0 : -1.0;
-        bufferInput -= sign * dump;
-        piezoFrontW_ -= sign * dump;
-    }
-    const double buffer = bufferInput > D::commonModeLimit ? D::commonModeLimit
-        : (bufferInput < -D::commonModeLimit ? -D::commonModeLimit : bufferInput);
-    piezoLastClamp_ = buffer - bufferInput;
-    piezoLastOpen_ = open;
-    // 4. C3 into U1B's bias network.
-    piezoC3_ = piezoC3Pole_ * piezoC3_ + piezoC3Gain_ * (buffer + piezoLastBuffer_);
-    piezoLastBuffer_ = buffer;
-    const double coupled = buffer - piezoC3_;
-    // 5. U1B: the drive its feedback would give, clipped at its output
-    // swing, with the clip's corners band-limited by a 12-tap BLAMP
-    // (PiezoBlampTable.h). C4's state lags the drive by the eight samples
-    // the pipeline holds, in a 0.48 Hz loop: 5e-4 rad.
-    constexpr double feedback = D::r7 / D::r8;
-    const double stageDrive = (1.0 + feedback) * coupled - feedback * piezoC4_;
-    // The corners are placed on the drive U1A's input would give if neither
-    // its input range nor the diodes stopped it: they only act while U1B
-    // is already past its swing, and their own corners, a sample or less
-    // from U1B's at 3 kHz, would bend the cubic the corner is found on.
-    const double freeDrive = (1.0 + feedback) * (freeInput - piezoC3_)
-        - feedback * piezoC4_;
-    auto& u = piezoDrive_;
-    auto& stage = piezoStage_;
-    u[0] = u[1];
-    u[1] = u[2];
-    u[2] = u[3];
-    u[3] = freeDrive;
-    // stage[m] is sample n - 7 + m: seven held back, this one, and four
-    // ahead that only hold corrections so far.
-#if defined(__clang__) || defined(__GNUC__)
-    __builtin_memmove(stage.data(), stage.data() + 1, (stage.size() - 1) * sizeof(double));
-#else
-    for (std::size_t m = 0; m + 1 < stage.size(); ++m)
-        stage[m] = stage[m + 1];
-#endif
-    stage[stage.size() - 1] = 0.0;
-    stage[7] += stageDrive > D::railHigh ? D::railHigh
-        : (stageDrive < D::railLow ? D::railLow : stageDrive);
-    if ((u[1] - D::railHigh) * (u[2] - D::railHigh) < 0.0)
-        piezoClipCorner(D::railHigh);
-    if ((u[1] - D::railLow) * (u[2] - D::railLow) < 0.0)
-        piezoClipCorner(D::railLow);
-    // 6. The output seven samples back: C4's and C5's states follow it, and
-    // the DI takes it through R9 and C5 off the pot.
-    const double gainStage = stage[0];
-    piezoC4_ = piezoC4Pole_ * piezoC4_ + piezoC4Gain_ * (gainStage + piezoLastStage_);
-    piezoC5_ = piezoC5Pole_ * piezoC5_ + piezoC5Gain_ * (gainStage + piezoLastStage_);
-    piezoLastStage_ = gainStage;
-    constexpr double load = D::volume * D::diInput / (D::volume + D::diInput);
-    piezoOutputVolts_ = load / (D::r9 + load) * (gainStage - piezoC5_);
-    lastPiezoOpen_ = static_cast<float>(open);
-    lastPiezoVoltage_ = static_cast<float>(piezoJackElement_ * open
-                                           + piezoJackInput_ * bufferInput);
-    lastPiezoInput_ = static_cast<float>(bufferInput);
-    lastPiezoDrive_ = static_cast<float>(stageDrive);
+    piezoPreamp_.Process(open);
     // Exact silence: once the input has stopped and every state is below
     // 10 nV (50 dB under the preamp's own 1.2 uV of noise) and the saddle's
     // histories below 50 nN, they are all zeroed together; zeroing one
@@ -15922,34 +15687,10 @@ float AculeleEngine::renderPiezo(float force) noexcept
     if (input == 0.0f)
     {
         const float saddleFloor = piezoSaddleFloor_;
-        constexpr double floor = 1.0e-8;
-        bool quiet = exact::abs(y[0]) < saddleFloor && exact::abs(y[1]) < saddleFloor
-            && exact::abs(piezoFrontW_) < floor && exact::abs(piezoFrontC2_) < floor
-            && exact::abs(piezoLastOpen_) < floor && exact::abs(piezoLastClamp_) < floor
-            && exact::abs(piezoC3_) < floor && exact::abs(piezoC4_) < floor
-            && exact::abs(piezoC5_) < floor && exact::abs(piezoLastBuffer_) < floor
-            && exact::abs(piezoLastStage_) < floor
-            && exact::abs(u[0]) < floor && exact::abs(u[1]) < floor
-            && exact::abs(u[2]) < floor && exact::abs(u[3]) < floor;
-        if (quiet)
-        {
-            for (float value : x)
-                if (!(exact::abs(value) < saddleFloor))
-                {
-                    quiet = false;
-                    break;
-                }
-        }
-        if (quiet)
-        {
-            for (double value : stage)
-                if (!(exact::abs(value) < floor))
-                {
-                    quiet = false;
-                    break;
-                }
-        }
-        if (quiet)
+        bool quiet = exact::abs(y[0]) < saddleFloor && exact::abs(y[1]) < saddleFloor;
+        for (float value : x)
+            quiet = quiet && exact::abs(value) < saddleFloor;
+        if (quiet && piezoPreamp_.IsQuiet())
             resetPiezo();
     }
     // 7. The level: the match to the microphones, on the output reference
@@ -15959,7 +15700,7 @@ float AculeleEngine::renderPiezo(float force) noexcept
     // overshoots where the two factors move apart.
     piezoTrim_ = settlingGlide(piezoTrim_, targetPiezoTrim_, parameterSmoothing_);
     const auto result = static_cast<float>(
-        static_cast<double>(piezoTrim_) * piezoOutputScale_ * piezoOutputVolts_);
+        static_cast<double>(piezoTrim_) * piezoOutputScale_ * piezoPreamp_.OutputVolts());
     if (!exact::isfinite(result))
     {
         resetPiezo();
@@ -16782,95 +16523,12 @@ void AculeleEngine::process(float* left, float* right, const OutputBuses& buses,
     }
 }
 
-// The room (EngineParameters::room) retains the original eight-line late
-// field: Jot and Chaigne, AES 90 (1991), preprint 3030, with a lossless
-// Hadamard mix and 17-41 ms lines. Its one-pole absorption preserves the
-// accepted 48 kHz decay at DC and 8 kHz (fs/4 below 32 kHz). Four allpasses
-// diffuse the input after an 8 ms delay. The room's own 9 kHz input pole and
-// the early reflections' 6.5 kHz pole retain the established spectral colour.
-// The legacy early table below is preserved for ablation. Directional mode
-// instead derives each receiver's delay and cardioid gain from the same ten
-// image paths in an explicit 5.2 x 4.1 x 2.7 m room. The source remains the
-// microphones' coherent mid; no unknown guitar radiation pattern is invented.
-// Corrected high-rate conversion uses matched anti-alias / anti-image FIRs;
-// their fixed group delay is taken out of the early and late input paths.
-namespace
-{
-struct RoomTap
-{
-    float milliseconds;
-    float left;
-    float right;
-};
-constexpr std::size_t roomTapTotal = 10;
-constexpr std::size_t roomLineTotal = 8;
-constexpr std::array<RoomTap, roomTapTotal> roomTaps { {
-    { 4.97f, 0.0973f, 0.0973f },  // floor
-    { 8.70f, 0.0542f, 0.0542f },  // wall behind the player
-    { 9.03f, 0.0406f, 0.0406f },  // ceiling
-    { 10.33f, 0.0408f, 0.0408f }, // floor, then the wall behind
-    { 12.52f, 0.0510f, 0.0207f }, // left wall
-    { 13.37f, 0.0342f, 0.0342f }, // wall behind the microphones
-    { 13.73f, 0.0395f, 0.0198f }, // floor, then the left wall
-    { 14.51f, 0.0279f, 0.0279f }, // floor, then the wall behind them
-    { 16.01f, 0.0165f, 0.0405f }, // right wall
-    { 16.99f, 0.0154f, 0.0335f }, // floor, then the right wall
-} };
-constexpr std::array<float, roomLineTotal> roomLineMilliseconds {
-    17.3f, 19.7f, 23.1f, 26.3f, 29.9f, 33.7f, 37.1f, 41.3f
-};
-// The late field's input passes four allpasses (Schroeder, JAES 10 (1962)
-// 219-223) at 0.65, so its echoes are dense from their start.
-constexpr std::array<float, 4> roomDiffuserMilliseconds { 5.3f, 3.7f, 2.3f, 1.3f };
-constexpr float roomDiffusion = 0.65f;
-constexpr float roomLowSeconds = 0.45f;
-constexpr float roomNyquistSeconds = 0.15f;
-constexpr double roomReferenceRate = 48000.0;
-constexpr double roomAbsorptionFrequency = 8000.0;
-constexpr float roomLateMilliseconds = 8.0f;
-// The late field's energy over the reflections' at the microphones.
-constexpr float roomLateShare = 1.5f;
-constexpr double roomMaximumRate = 64000.0;
-
-bool roomPrime(int value) noexcept
-{
-    if (value < 2)
-        return false;
-    for (int divisor = 2; divisor * divisor <= value; ++divisor)
-        if (value % divisor == 0)
-            return false;
-    return true;
-}
-
-// The eight lines' Hadamard mix, in place, normalised to stay lossless.
-[[maybe_unused]] void roomHadamard(std::array<float, roomLineTotal>& values) noexcept
-{
-    // The eight-point transform written out stage by stage (spans 1, 2, 4),
-    // each butterfly the same sum and difference as the loop it replaces.
-    static_assert(roomLineTotal == 8, "the transform below has eight points");
-    const auto butterfly = [&values] (std::size_t low, std::size_t high)
-    {
-        const float a = values[low];
-        const float b = values[high];
-        values[low] = a + b;
-        values[high] = a - b;
-    };
-    butterfly(0, 1); butterfly(2, 3); butterfly(4, 5); butterfly(6, 7);
-    butterfly(0, 2); butterfly(1, 3); butterfly(4, 6); butterfly(5, 7);
-    butterfly(0, 4); butterfly(1, 5); butterfly(2, 6); butterfly(3, 7);
-    for (auto& value : values)
-        value *= 0.35355339f;
-}
-} // namespace
-
 void AculeleEngine::RoomAmbience::prepare(double hostRate,
     bool directionalReflections, bool correctedRateConversion) noexcept
 {
-    directional = directionalReflections;
+    using RoomDesign = protocodus::dsp::reverbs::AcousticCaptureRoomDesign;
     rateConversion = correctedRateConversion;
-    static_assert(roomTapTotal == static_cast<std::size_t>(tapCount)
-                  && roomLineTotal == static_cast<std::size_t>(lineCount));
-    decimation = std::max(1, static_cast<int>(std::ceil(hostRate / roomMaximumRate)));
+    decimation = std::max(1, static_cast<int>(std::ceil(hostRate / RoomDesign::kMaximumRate)));
     inverseDecimation = 1.0f / static_cast<float>(decimation);
     const double rate = hostRate / decimation;
     const int conversionDelay = rateConversion && decimation > 1 ? converterOrder : 0;
@@ -16912,454 +16570,25 @@ void AculeleEngine::RoomAmbience::prepare(double hostRate,
                     = static_cast<float>(converterCoefficients[static_cast<std::size_t>(index)] / phaseSum);
         }
     }
-    // A fixed, gentle narrowing of the room below 150 Hz. Design at the
-    // host rate because the side is observed after reconstruction. This
-    // leaves the accepted room's feedback, diffusion and arrivals intact.
-    const double sideK = std::tan(piDouble * 150.0 / hostRate);
-    const double sideNorm = 1.0 / (1.0 + std::sqrt(2.0) * sideK + sideK * sideK);
-    sideHighpassCoefficients = { sideNorm, -2.0 * sideNorm, sideNorm,
-        2.0 * (sideK * sideK - 1.0) * sideNorm,
-        (1.0 - std::sqrt(2.0) * sideK + sideK * sideK) * sideNorm };
-    const auto samples = [rate] (float milliseconds)
-    {
-        return static_cast<int>(std::lround(static_cast<double>(milliseconds)
-                                            * 1.0e-3 * rate));
-    };
-    for (std::size_t tap = 0; tap < roomTaps.size(); ++tap)
-    {
-        tapDelays[tap] = std::clamp(samples(roomTaps[tap].milliseconds)
-                                      - conversionDelay, 1, earlyCapacity - 1);
-        tapLeft[tap] = roomTaps[tap].left;
-        tapRight[tap] = roomTaps[tap].right;
-    }
-    if (directional)
-    {
-        // Allen/Berkley image paths, with receiver cardioid D=(1+cos(theta))/2
-        // (Xu et al., 2023, eq. 9). Coordinates are metres: 5.2 x 4.1 x 2.7 m,
-        // source (2.3,1.5,.95), receivers (+/- .10,.32,0) from that source,
-        // both facing -Y. This is an explicit room/microphone arrangement,
-        // not an inferred guitar radiation pattern. Retain one coherent mid.
-        struct Image { double x, y, z, reflection; };
-        constexpr std::array<Image, roomTapTotal> images {{
-            { 2.3, 1.5, -0.95, 0.88 },
-            { 2.3, -1.5, 0.95, 0.80 },
-            { 2.3, 1.5, 4.45, 0.62 },
-            { 2.3, -1.5, -0.95, 0.88 * 0.80 },
-            { -2.3, 1.5, 0.95, 0.80 },
-            { 2.3, 6.7, 0.95, 0.75 },
-            { -2.3, 1.5, -0.95, 0.88 * 0.80 },
-            { 2.3, 6.7, -0.95, 0.88 * 0.75 },
-            { 8.1, 1.5, 0.95, 0.75 },
-            { 8.1, 1.5, -0.95, 0.88 * 0.75 },
-        }};
-        const double directDistance = std::sqrt(0.10 * 0.10 + 0.32 * 0.32);
-        const double directivity = 0.5 * (1.0 + 0.32 / directDistance);
-        for (std::size_t tap = 0; tap < images.size(); ++tap)
-            for (int channel = 0; channel < 2; ++channel)
-            {
-                const auto& source = images[tap];
-                const double dx = source.x - (channel == 0 ? 2.2 : 2.4);
-                const double dy = source.y - 1.82;
-                const double dz = source.z - 0.95;
-                const double distance = std::sqrt(dx * dx + dy * dy + dz * dz);
-                const double delay = std::clamp((distance - directDistance) / 343.0
-                    * rate - conversionDelay, 2.0, static_cast<double>(earlyCapacity - 3));
-                auto& arrival = channel == 0 ? arrivalsLeft[tap] : arrivalsRight[tap];
-                const int integral = static_cast<int>(std::floor(delay));
-                const double fraction = delay - integral;
-                arrival.firstDelay = integral - 1;
-                arrival.weights = {
-                    static_cast<float>(-fraction * (1.0 - fraction) * (2.0 - fraction) / 6.0),
-                    static_cast<float>((1.0 + fraction) * (1.0 - fraction) * (2.0 - fraction) / 2.0),
-                    static_cast<float>((1.0 + fraction) * fraction * (2.0 - fraction) / 2.0),
-                    static_cast<float>(-(1.0 + fraction) * fraction * (1.0 - fraction) / 6.0)
-                };
-                for (std::size_t point = 0; point < arrival.weights.size(); ++point)
-                    arrivalWeights[static_cast<std::size_t>(channel)][tap / 4][point][tap % 4]
-                        = arrival.weights[point];
-                auto& gain = channel == 0 ? tapLeft[tap] : tapRight[tap];
-                gain = static_cast<float>(source.reflection * directDistance / distance
-                    * (0.5 * (1.0 - dy / distance) / directivity));
-            }
-    }
-    lateDelay = std::clamp(samples(roomLateMilliseconds) - conversionDelay,
-                           1, earlyCapacity - 1);
-    longest = lateDelay;
-    for (std::size_t diffuser = 0; diffuser < diffuserLengths.size(); ++diffuser)
-    {
-        int length = std::clamp(samples(roomDiffuserMilliseconds[diffuser]), 2,
-                                diffuserCapacity - 1);
-        while (!roomPrime(length) && length < diffuserCapacity - 1)
-            ++length;
-        diffuserLengths[diffuser] = length;
-        longest += length;
-    }
-    for (std::size_t line = 0; line < lengths.size(); ++line)
-    {
-        // Each line a prime number of samples, so no two share a period.
-        int length = std::clamp(samples(roomLineMilliseconds[line]), 2,
-                                lineCapacity - 1);
-        while (!roomPrime(length) && length < lineCapacity - 1)
-            ++length;
-        lengths[line] = length;
-        longest = std::max(longest, length + lateDelay + diffuserLengths[0]
-                           + diffuserLengths[1] + diffuserLengths[2] + diffuserLengths[3]);
-        const double perLow = std::pow(10.0, -3.0 * length / (roomLowSeconds * rate));
-        double pole;
-        if (rate == roomReferenceRate)
-        {
-            // Keep the chosen reference room bit for bit, including its
-            // per-line decay spread and the normalisation measured below.
-            const double perHigh = std::pow(10.0,
-                -3.0 * length / (roomNyquistSeconds * rate));
-            pole = (perLow - perHigh) / (perLow + perHigh);
-        }
-        else
-        {
-            int referenceLength = static_cast<int>(std::lround(
-                static_cast<double>(roomLineMilliseconds[line])
-                    * 1.0e-3 * roomReferenceRate));
-            while (!roomPrime(referenceLength))
-                ++referenceLength;
-            const double referenceLow = std::pow(10.0,
-                -3.0 * referenceLength / (roomLowSeconds * roomReferenceRate));
-            const double referenceHigh = std::pow(10.0,
-                -3.0 * referenceLength / (roomNyquistSeconds * roomReferenceRate));
-            const double referencePole = (referenceLow - referenceHigh)
-                                      / (referenceLow + referenceHigh);
-            const double frequency = std::min(roomAbsorptionFrequency, 0.25 * rate);
-            const double referenceCosine = std::cos(2.0 * piDouble
-                * frequency / roomReferenceRate);
-            const double referenceMagnitude = referenceLow * (1.0 - referencePole)
-                / std::sqrt(1.0 - 2.0 * referencePole * referenceCosine
-                            + referencePole * referencePole);
-            // A line's attenuation is accumulated once per delay. Match
-            // its physical decay time, including prime rounding of both
-            // delays, rather than copying a gain per circulation.
-            const double periodRatio = (length / rate)
-                / (referenceLength / roomReferenceRate);
-            const double relativeMagnitude = std::pow(referenceMagnitude, periodRatio)
-                                           / perLow;
-            const double ratio = relativeMagnitude * relativeMagnitude;
-            const double cosine = std::cos(2.0 * piDouble * frequency / rate);
-            // ratio = (1-p)^2 / (1-2p*cos(w)+p^2). The smaller root
-            // below avoids subtracting nearly equal positive numbers.
-            const double a = 1.0 - ratio * cosine;
-            const double b = 1.0 - ratio;
-            pole = b / (a + std::sqrt(std::max(0.0, a * a - b * b)));
-        }
-        absorptionPole[line] = static_cast<float>(pole);
-        absorptionGain[line] = static_cast<float>(perLow * (1.0 - pole));
-    }
-    // The established 9 kHz room pole belongs to the room's own grid. The
-    // converter handles host-band anti-aliasing independently of that colour.
-    inputCoefficient = static_cast<float>(-std::expm1(-2.0 * piDouble * 9000.0
-        / (rateConversion ? rate : hostRate)));
-    earlyCoefficient = static_cast<float>(-std::expm1(-2.0 * piDouble
-                                                      * std::min(6500.0, 0.4 * rate) / rate));
-    // Normalise: the reflections and the late field at their share, then
-    // the whole room to unit energy gain for a signal weighted as a guitar's
-    // is, its power falling above 1 kHz (a one-pole's): the room keeps its
-    // longest decay where that power is, so a white signal's gain would read
-    // the room 6 dB quieter than a guitar hears it. The gain is a ratio of
-    // energies at the room's own rate, which a host-rate signal keeps too.
-    outputScale = 1.0f;
-    const int length = static_cast<int>(1.4 * rate);
-    const double weighting = -std::expm1(-2.0 * piDouble * 1000.0 / rate);
-    double weightedEnergy = 0.0;
-    {
-        double value = weighting;
-        for (int index = 0; index < length; ++index)
-        {
-            weightedEnergy += value * value;
-            value *= 1.0 - weighting;
-        }
-    }
-    double earlyEnergy = 0.0, lateEnergy = 0.0;
-    for (int pass = 0; pass < 2; ++pass)
-    {
-        reset();
-        double energy = 0.0;
-        double drive = weighting;
-        // Pass 0 measures the reflections alone (no late input), pass 1 the
-        // late field alone.
-        const auto savedLeft = tapLeft;
-        const auto savedRight = tapRight;
-        if (pass == 1)
-        {
-            tapLeft.fill(0.0f);
-            tapRight.fill(0.0f);
-        }
-        lateInput = pass == 1 ? 1.0f : 0.0f;
-        for (int index = 0; index < length; ++index)
-        {
-            step(static_cast<float>(drive));
-            drive *= 1.0 - weighting;
-            if (drive < 1.0e-12)
-                drive = 0.0;
-            energy += 0.5 * (static_cast<double>(currentLeft) * currentLeft
-                             + static_cast<double>(currentRight) * currentRight);
-        }
-        tapLeft = savedLeft;
-        tapRight = savedRight;
-        (pass == 0 ? earlyEnergy : lateEnergy) = energy;
-    }
-    lateInput = static_cast<float>(std::sqrt(roomLateShare * earlyEnergy
-                                             / std::max(lateEnergy, 1.0e-30)));
-    outputScale = static_cast<float>(std::sqrt(weightedEnergy / std::max(
-        earlyEnergy * (1.0 + roomLateShare), 1.0e-30)));
-    reset();
+    prepareWet(hostRate, rate, conversionDelay, directionalReflections, rateConversion);
+    resetConverter();
 }
 
 void AculeleEngine::RoomAmbience::reset() noexcept
 {
-    for (auto& line : lines)
-        line.fill(0.0f);
-    heads.fill(0);
-    absorptionState.fill(0.0f);
-    early.fill(0.0f);
-    earlyHead = 0;
-    for (auto& diffuser : diffusers)
-        diffuser.fill(0.0f);
-    diffuserHeads.fill(0);
-    inputState = 0.0f;
-    earlyLeft = earlyRight = 0.0f;
+    resetWet();
+    resetConverter();
+}
+
+void AculeleEngine::RoomAmbience::resetConverter() noexcept
+{
     phase = 0;
     accumulator = 0.0f;
     previousLeft = previousRight = 0.0f;
-    currentLeft = currentRight = 0.0f;
-    sideHighpassState.fill(0.0);
     converterInput.fill(0.0f);
     converterLeft.fill(0.0f);
     converterRight.fill(0.0f);
     converterInputHead = converterOutputHead = 0;
-    quietSamples = 0;
-    active = false;
-}
-
-void AculeleEngine::RoomAmbience::step(float input) noexcept
-{
-    // The ring is stored twice, one capacity apart, so a read at any delay
-    // below the capacity is one contiguous address with no wrap.
-    early[static_cast<std::size_t>(earlyHead)] = input;
-    early[static_cast<std::size_t>(earlyHead + earlyCapacity)] = input;
-    const float* const newest = early.data() + earlyHead + earlyCapacity;
-    const auto delayed = [newest] (int delay) { return newest[-delay]; };
-    float reflectedLeft = 0.0f;
-    float reflectedRight = 0.0f;
-    if (directional)
-    {
-#if defined(__clang__) || defined(__GNUC__)
-        // Four taps at once, each lane the one-tap sum's own products and
-        // additions in its order; the taps then join the sum one at a time
-        // in tap order, as ever.
-        typedef float Vector __attribute__((vector_size(16), aligned(4), may_alias));
-        const auto reflect = [newest] (const std::array<Arrival, tapCount>& arrivals,
-                                       const auto& weights,
-                                       const std::array<float, tapCount>& gains)
-        {
-            float reflected = 0.0f;
-            for (std::size_t group = 0; group < static_cast<std::size_t>(tapGroups); ++group)
-            {
-                const std::size_t tap = 4 * group;
-                // A lane past the last tap reads the last tap's points, at
-                // zero weight, and is not summed.
-                const float* first[4];
-                for (std::size_t lane = 0; lane < 4; ++lane)
-                    first[lane] = newest - arrivals[std::min(tap + lane,
-                        static_cast<std::size_t>(tapCount - 1))].firstDelay;
-                Vector value = { 0.0f, 0.0f, 0.0f, 0.0f };
-                for (int point = 0; point < 4; ++point)
-                {
-                    Vector weight;
-                    __builtin_memcpy(&weight, weights[group][static_cast<std::size_t>(point)].data(),
-                                     sizeof(weight));
-                    const Vector sample = { first[0][-point], first[1][-point],
-                                            first[2][-point], first[3][-point] };
-                    value += weight * sample;
-                }
-                reflected += gains[tap] * value[0];
-                reflected += gains[tap + 1] * value[1];
-                if (tap + 2 < tapCount)
-                {
-                    reflected += gains[tap + 2] * value[2];
-                    if (tap + 3 < tapCount)
-                        reflected += gains[tap + 3] * value[3];
-                }
-            }
-            return reflected;
-        };
-        reflectedLeft = reflect(arrivalsLeft, arrivalWeights[0], tapLeft);
-        reflectedRight = reflect(arrivalsRight, arrivalWeights[1], tapRight);
-#else
-        const auto arrivalValue = [newest] (const Arrival& arrival)
-        {
-            // Weight i reads the sample firstDelay + i steps back.
-            const float* const first = newest - arrival.firstDelay;
-            static_assert(std::tuple_size<decltype(arrival.weights)>::value == 4,
-                          "the arrival is a four-point interpolation");
-            const auto& weight = arrival.weights;
-            float value = 0.0f;
-            value += weight[0] * first[0];
-            value += weight[1] * first[-1];
-            value += weight[2] * first[-2];
-            value += weight[3] * first[-3];
-            return value;
-        };
-        for (std::size_t tap = 0; tap < tapDelays.size(); ++tap)
-        {
-            reflectedLeft += tapLeft[tap] * arrivalValue(arrivalsLeft[tap]);
-            reflectedRight += tapRight[tap] * arrivalValue(arrivalsRight[tap]);
-        }
-#endif
-    }
-    else
-        for (std::size_t tap = 0; tap < tapDelays.size(); ++tap)
-        {
-            const float value = delayed(tapDelays[tap]);
-            reflectedLeft += tapLeft[tap] * value;
-            reflectedRight += tapRight[tap] * value;
-        }
-    float late = lateInput * delayed(lateDelay);
-    earlyHead = earlyHead + 1 == earlyCapacity ? 0 : earlyHead + 1;
-    earlyLeft += earlyCoefficient * (reflectedLeft - earlyLeft);
-    earlyRight += earlyCoefficient * (reflectedRight - earlyRight);
-
-    for (std::size_t diffuser = 0; diffuser < diffusers.size(); ++diffuser)
-    {
-        auto& line = diffusers[diffuser];
-        int& head = diffuserHeads[diffuser];
-        const float stored = line[static_cast<std::size_t>(head)];
-        float written = late + roomDiffusion * stored;
-        if (exact::abs(written) < 1.0e-20f)
-            written = 0.0f;
-        line[static_cast<std::size_t>(head)] = written;
-        head = head + 1 == diffuserLengths[diffuser] ? 0 : head + 1;
-        late = stored - roomDiffusion * written;
-    }
-#if defined(__clang__) || defined(__GNUC__)
-    {
-        typedef float Vector __attribute__((vector_size(16), aligned(4), may_alias));
-        typedef std::int32_t Mask __attribute__((vector_size(16), aligned(4), may_alias));
-        constexpr std::int32_t floorBits = 0x1e3ce508; // 1.0e-20f
-        const auto flush20 = [] (Vector v) noexcept
-        {
-            const Mask bits = reinterpret_cast<Mask>(v);
-            return reinterpret_cast<Vector>(bits & ~((bits & 0x7fffffff) < floorBits));
-        };
-        const auto load4 = [] (const float* p) noexcept
-        {
-            Vector v;
-            __builtin_memcpy(&v, p, sizeof(v));
-            return v;
-        };
-        const auto store4 = [] (float* p, Vector v) noexcept
-        {
-            __builtin_memcpy(p, &v, sizeof(v));
-        };
-        const Vector stored0 = { lines[0][static_cast<std::size_t>(heads[0])],
-                                 lines[1][static_cast<std::size_t>(heads[1])],
-                                 lines[2][static_cast<std::size_t>(heads[2])],
-                                 lines[3][static_cast<std::size_t>(heads[3])] };
-        const Vector stored1 = { lines[4][static_cast<std::size_t>(heads[4])],
-                                 lines[5][static_cast<std::size_t>(heads[5])],
-                                 lines[6][static_cast<std::size_t>(heads[6])],
-                                 lines[7][static_cast<std::size_t>(heads[7])] };
-        bool silent = input == 0.0f && late == 0.0f
-            && stored0[0] == 0.0f && stored0[1] == 0.0f
-            && stored0[2] == 0.0f && stored0[3] == 0.0f
-            && stored1[0] == 0.0f && stored1[1] == 0.0f
-            && stored1[2] == 0.0f && stored1[3] == 0.0f;
-        const Vector s0 = flush20(load4(absorptionGain.data()) * stored0
-            + load4(absorptionPole.data()) * load4(absorptionState.data()));
-        const Vector s1 = flush20(load4(absorptionGain.data() + 4) * stored1
-            + load4(absorptionPole.data() + 4) * load4(absorptionState.data() + 4));
-        store4(absorptionState.data(), s0);
-        store4(absorptionState.data() + 4, s1);
-        float lateLeft = 0.0f;
-        lateLeft += s0[0]; lateLeft += s0[1]; lateLeft += s0[2]; lateLeft += s0[3];
-        lateLeft -= s1[0]; lateLeft -= s1[1]; lateLeft -= s1[2]; lateLeft -= s1[3];
-        float lateRight = 0.0f;
-        lateRight += s0[0]; lateRight -= s0[1]; lateRight += s0[2]; lateRight -= s0[3];
-        lateRight += s1[0]; lateRight -= s1[1]; lateRight += s1[2]; lateRight -= s1[3];
-
-        const auto hadamard4 = [] (Vector v) noexcept
-        {
-            const Vector u = __builtin_shufflevector(v, v, 0, 0, 2, 2)
-                           + __builtin_shufflevector(v, -v, 1, 5, 3, 7);
-            return __builtin_shufflevector(u, u, 0, 1, 0, 1)
-                 + __builtin_shufflevector(u, -u, 2, 3, 6, 7);
-        };
-        const Vector w0 = hadamard4(s0);
-        const Vector w1 = hadamard4(s1);
-        const Vector h0 = (w0 + w1) * 0.35355339f;
-        const Vector h1 = (w0 - w1) * 0.35355339f;
-        const Vector signScale = { 0.35355339f, 0.35355339f, -0.35355339f, -0.35355339f };
-        const Vector lateV = { late, late, late, late };
-        const Vector written0 = flush20(h0 + signScale * lateV);
-        const Vector written1 = flush20(h1 + signScale * lateV);
-        lines[0][static_cast<std::size_t>(heads[0])] = written0[0];
-        lines[1][static_cast<std::size_t>(heads[1])] = written0[1];
-        lines[2][static_cast<std::size_t>(heads[2])] = written0[2];
-        lines[3][static_cast<std::size_t>(heads[3])] = written0[3];
-        lines[4][static_cast<std::size_t>(heads[4])] = written1[0];
-        lines[5][static_cast<std::size_t>(heads[5])] = written1[1];
-        lines[6][static_cast<std::size_t>(heads[6])] = written1[2];
-        lines[7][static_cast<std::size_t>(heads[7])] = written1[3];
-        for (std::size_t line = 0; line < roomLineTotal; ++line)
-            heads[line] = heads[line] + 1 == lengths[line] ? 0 : heads[line] + 1;
-        if (exact::abs(earlyLeft) < 1.0e-20f)
-            earlyLeft = 0.0f;
-        if (exact::abs(earlyRight) < 1.0e-20f)
-            earlyRight = 0.0f;
-        currentLeft = outputScale * (earlyLeft + 0.35355339f * lateLeft);
-        currentRight = outputScale * (earlyRight + 0.35355339f * lateRight);
-        silent = silent && earlyLeft == 0.0f && earlyRight == 0.0f;
-        quietSamples = silent ? quietSamples + 1 : 0;
-        if (quietSamples > longest + earlyCapacity)
-            active = false;
-    }
-#else
-    std::array<float, roomLineTotal> outputs {};
-    float lateLeft = 0.0f;
-    float lateRight = 0.0f;
-    bool silent = input == 0.0f && late == 0.0f;
-    for (std::size_t line = 0; line < outputs.size(); ++line)
-    {
-        const float stored = lines[line][static_cast<std::size_t>(heads[line])];
-        silent = silent && stored == 0.0f;
-        float& state = absorptionState[line];
-        state = absorptionGain[line] * stored + absorptionPole[line] * state;
-        if (exact::abs(state) < 1.0e-20f)
-            state = 0.0f;
-        outputs[line] = state;
-        // Two orthogonal sign patterns, so left and right decorrelate.
-        lateLeft += line < 4 ? state : -state;
-        lateRight += (line & 1u) == 0u ? state : -state;
-    }
-    roomHadamard(outputs);
-    for (std::size_t line = 0; line < outputs.size(); ++line)
-    {
-        // The input enters every line with its own sign (a third pattern).
-        const float sign = ((line >> 1u) & 1u) == 0u ? 1.0f : -1.0f;
-        float written = outputs[line] + sign * 0.35355339f * late;
-        if (exact::abs(written) < 1.0e-20f)
-            written = 0.0f;
-        lines[line][static_cast<std::size_t>(heads[line])] = written;
-        heads[line] = heads[line] + 1 == lengths[line] ? 0 : heads[line] + 1;
-    }
-    if (exact::abs(earlyLeft) < 1.0e-20f)
-        earlyLeft = 0.0f;
-    if (exact::abs(earlyRight) < 1.0e-20f)
-        earlyRight = 0.0f;
-    currentLeft = outputScale * (earlyLeft + 0.35355339f * lateLeft);
-    currentRight = outputScale * (earlyRight + 0.35355339f * lateRight);
-    silent = silent && earlyLeft == 0.0f && earlyRight == 0.0f;
-    quietSamples = silent ? quietSamples + 1 : 0;
-    // Past the longest path with nothing in or out, every state is zero.
-    if (quietSamples > longest + earlyCapacity)
-        active = false;
-#endif
 }
 
 void AculeleEngine::RoomAmbience::process(float input, float& left,
@@ -17394,10 +16623,7 @@ void AculeleEngine::RoomAmbience::process(float input, float& left,
                 filtered += static_cast<double>(converterCoefficients[static_cast<std::size_t>(coefficient)])
                     * converterInput[static_cast<std::size_t>(index)];
             }
-            inputState += inputCoefficient * (static_cast<float>(filtered) - inputState);
-            if (exact::abs(inputState) < 1.0e-20f)
-                inputState = 0.0f;
-            step(inputState);
+            step(filterInput(static_cast<float>(filtered)));
             converterOutputHead = converterOutputHead == converterOrder
                 ? 0 : converterOutputHead + 1;
             converterLeft[static_cast<std::size_t>(converterOutputHead)] = currentLeft;
@@ -17428,10 +16654,7 @@ void AculeleEngine::RoomAmbience::process(float input, float& left,
         phase = phase + 1 == decimation ? 0 : phase + 1;
         return;
     }
-    inputState += inputCoefficient * (input - inputState);
-    if (exact::abs(inputState) < 1.0e-20f)
-        inputState = 0.0f;
-    accumulator += inputState;
+    accumulator += filterInput(input);
     if (++phase >= decimation)
     {
         phase = 0;
@@ -17444,21 +16667,6 @@ void AculeleEngine::RoomAmbience::process(float input, float& left,
     const float share = static_cast<float>(phase + 1) * inverseDecimation;
     left = previousLeft + share * (currentLeft - previousLeft);
     right = previousRight + share * (currentRight - previousRight);
-}
-
-float AculeleEngine::RoomAmbience::coherentSide(float side) noexcept
-{
-    const auto& c = sideHighpassCoefficients;
-    const double result = c[0] * side + sideHighpassState[0];
-    const double first = c[1] * side - c[3] * result + sideHighpassState[1];
-    const double second = c[2] * side - c[4] * result;
-    sideHighpassState[0] = exact::abs(first) < 1.0e-20 ? 0.0 : first;
-    sideHighpassState[1] = exact::abs(second) < 1.0e-20 ? 0.0 : second;
-    // The room's source can become silent before this output filter does.
-    // Keep advancing its finite tail until the same room floor clears it.
-    if (sideHighpassState[0] != 0.0 || sideHighpassState[1] != 0.0)
-        active = true;
-    return static_cast<float>(result);
 }
 
 void AculeleEngine::processIdleFlush(float samplePeak) noexcept
@@ -17602,7 +16810,7 @@ float AculeleEngine::getLastBridgeBodyForce() const noexcept
 
 float AculeleEngine::getLastPiezoVoltage() const noexcept
 {
-    return lastPiezoVoltage_;
+    return static_cast<float>(piezoPreamp_.GetProbe().jack);
 }
 
 double AculeleEngine::getPiezoNewtonsPerUnit() const noexcept
@@ -17612,7 +16820,9 @@ double AculeleEngine::getPiezoNewtonsPerUnit() const noexcept
 
 AculeleEngine::PiezoProbe AculeleEngine::getLastPiezoProbe() const noexcept
 {
-    return { lastPiezoOpen_, lastPiezoVoltage_, lastPiezoInput_, lastPiezoDrive_ };
+    const auto probe = piezoPreamp_.GetProbe();
+    return { static_cast<float>(probe.openCircuit), static_cast<float>(probe.jack),
+             static_cast<float>(probe.bufferInput), static_cast<float>(probe.gainStageDrive) };
 }
 
 float AculeleEngine::getLastBridgePower() const noexcept

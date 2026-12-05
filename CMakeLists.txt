@@ -42,7 +42,7 @@ add_library(AculeleDSP STATIC
     Source/DSP/AculelePerformer.h
     Source/DSP/AculelePresets.h)
 target_include_directories(AculeleDSP PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/Source")
-target_link_libraries(AculeleDSP PRIVATE Protocodus::DSP)
+target_link_libraries(AculeleDSP PUBLIC Protocodus::DSP)
 target_compile_features(AculeleDSP PUBLIC cxx_std_20)
 set_target_properties(AculeleDSP PROPERTIES POSITION_INDEPENDENT_CODE ON)
 if(MSVC)
@@ -58,7 +58,7 @@ endif()
 if(NOT MSVC)
     add_library(AculeleDSPCxx17 OBJECT ${ACULELE_DSP_SOURCES})
     target_include_directories(AculeleDSPCxx17 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/Source")
-    target_link_libraries(AculeleDSPCxx17 PRIVATE Protocodus::DSP)
+    target_link_libraries(AculeleDSPCxx17 PUBLIC Protocodus::DSP)
     set_target_properties(AculeleDSPCxx17 PROPERTIES
         CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
     target_compile_options(AculeleDSPCxx17 PRIVATE -Wall -Wextra -Werror)

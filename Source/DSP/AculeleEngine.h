@@ -12,6 +12,7 @@
 #include "HandGestures.h"
 #include "OutputStage.h"
 #include "PerformanceRealism.h"
+#include "ProtocodusDSP/Reverbs/AcousticCaptureRoom.h"
 
 #include <array>
 #include <algorithm>
@@ -2368,93 +2369,31 @@ private:
     // output a stereo pair, energy-normalised at prepare for approximately
     // stable direct-to-reverberant level across rates. Its absorption keeps
     // the 48 kHz reference decay at DC and 8 kHz (fs/4 below 32 kHz).
-    struct RoomAmbience
+    struct RoomAmbience : protocodus::dsp::reverbs::AcousticCaptureRoom
     {
-        static constexpr int lineCount = 8;
-        static constexpr int lineCapacity = 4096;
-        static constexpr int earlyCapacity = 2048;
-        static constexpr int tapCount = 10;
-        static constexpr int diffuserCapacity = 512;
-        // One coherent source, observed by a 20 cm spaced cardioid pair.
-        // Each image has its own receiver delay, with cubic interpolation.
-        struct Arrival
-        {
-            int firstDelay { 1 };
-            std::array<float, 4> weights {};
-        };
-        static constexpr int tapGroups = (tapCount + 3) / 4;
-        // Two 64-internal-sample Blackman-windowed sinc filters. The first
-        // rejects aliases before decimation; the second rejects images.
-        // Their combined group delay is removed from every room arrival.
+        // The input and reconstruction FIRs each span 64 internal samples.
         static constexpr int converterOrder = 64;
         static constexpr int maximumDecimation = 12; // through 768 kHz
         static constexpr int converterCapacity = converterOrder * maximumDecimation + 1;
 
-        bool active { false };
-        bool directional { false };
         bool rateConversion { false };
         int decimation { 1 };
         float inverseDecimation { 1.0f };
         int phase { 0 };
         float accumulator { 0.0f };
-        float inputCoefficient { 1.0f };
-        float inputState { 0.0f };
-        float previousLeft { 0.0f };
-        float previousRight { 0.0f };
-        float currentLeft { 0.0f };
-        float currentRight { 0.0f };
-        int earlyHead { 0 };
-        int lateDelay { 1 };
-        // The late field's input gain, set at prepare to its share.
-        float lateInput { 1.0f };
-        int longest { 1 };
-        float earlyCoefficient { 1.0f };
-        float earlyLeft { 0.0f };
-        float earlyRight { 0.0f };
-        float outputScale { 1.0f };
-        // Internal samples since anything but an exact zero went in or came
-        // out; past the longest path every state is zero again.
-        int quietSamples { 0 };
+        float previousLeft { 0.0f }, previousRight { 0.0f };
         int converterLength { 1 };
         int converterInputHead { 0 }, converterOutputHead { 0 };
-        // Host-rate 150 Hz Butterworth high-pass on the wet side only. The
-        // room's original mid is retained independently at the output sum.
-        std::array<double, 5> sideHighpassCoefficients {};
-        std::array<double, 2> sideHighpassState {};
-        std::array<int, lineCount> lengths {};
-        std::array<int, lineCount> heads {};
-        std::array<float, lineCount> absorptionState {};
-        std::array<float, lineCount> absorptionGain {};
-        std::array<float, lineCount> absorptionPole {};
-        std::array<int, 4> diffuserLengths {};
-        std::array<int, 4> diffuserHeads {};
-        std::array<int, tapCount> tapDelays {};
-        std::array<float, tapCount> tapLeft {};
-        std::array<float, tapCount> tapRight {};
-        std::array<Arrival, tapCount> arrivalsLeft {}, arrivalsRight {};
-        // The same weights four taps a row, point k of tap 4 g + t at
-        // [channel][g][k][t], so step forms four taps' arrivals at once;
-        // the taps past tapCount weigh zero.
-        std::array<std::array<std::array<std::array<float, 4>, 4>,
-                              tapGroups>, 2> arrivalWeights {};
-        // Held twice, one capacity apart (see step()).
-        std::array<float, 2 * earlyCapacity> early {};
-        // Four Schroeder allpasses diffusing what enters the late field.
-        std::array<std::array<float, diffuserCapacity>, 4> diffusers {};
         std::array<float, converterOrder + 1> converterLeft {}, converterRight {};
         std::array<float, converterCapacity> converterCoefficients {}, converterInput {};
         std::array<std::array<float, converterOrder + 1>, maximumDecimation>
             converterPhases {};
-        std::array<std::array<float, lineCapacity>, lineCount> lines {};
 
         void prepare(double hostRate, bool directionalReflections = false,
                      bool correctedRateConversion = false) noexcept;
         void reset() noexcept;
-        // One host sample of the mid signal in (already scaled by the send),
-        // the room's left and right out.
+        void resetConverter() noexcept;
         void process(float input, float& left, float& right) noexcept;
-        float coherentSide(float side) noexcept;
-        void step(float input) noexcept;
     };
 
     static constexpr int piezoDiodePoints = 1025;

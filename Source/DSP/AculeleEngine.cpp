@@ -5163,8 +5163,8 @@ void AculeleEngine::prepare(double sampleRate, int)
     auto outputCompressor = protocodus::kVuGuard;
     if (lowRateOutputReserve_)
         outputCompressor.thresholdDb += lowRateOutputReserveDb;
-    mainOutput_.Prepare(sampleRate_, outputCompressor);
-    piezoOutput_.Prepare(sampleRate_, outputCompressor);
+    mainOutput_.Prepare(sampleRate_, outputCompressor, protocodus::kTruePeakLimiter);
+    piezoOutput_.Prepare(sampleRate_, outputCompressor, protocodus::kTruePeakLimiter);
 #if ACULELE_EXTENDED_SAMPLE_RATES
     const auto active = static_cast<std::size_t>(delayCapacityForRate(sampleRate_));
     pickReleaseDisplacement_.prepareSize(active);

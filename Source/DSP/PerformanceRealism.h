@@ -120,6 +120,31 @@ struct PerformanceRealism
     // (p(1 - p) / (p0(1 - p0)))^0.22 so stiffer bridgeward contacts unload
     // faster and more compliant soundhole-ward contacts unload more warmly.
     bool pluckBoundaryCompliance { true };
+    // Keep the solved release hump non-negative (|X|, chosen in 0.4.39 at
+    // Docs/decisions.md; AculeleEngine::writePickRelease). Off, the direction
+    // follows the sign of the sampled cross term X (pre-0.4.39), which flips
+    // with velocity on some notes.
+    bool pickReleaseDirection { true };
+    // In a line played legato, a key overlapping the last note takes that
+    // note's string when no free string is under the hand
+    // (AculeleEngine::chooseString). Off, a note never takes a string whose
+    // key is down while another serves.
+    bool legatoLines { true };
+    // A chord still forming (keys inside the chord window) refrets a note
+    // that has already sounded when the next key needs its string or the
+    // shape leaves one hand; the note is plucked again where the whole shape
+    // puts it (AculeleEngine::reshapeFormingChord). Off, a sounded note keeps
+    // its string and only attacks not yet struck move.
+    bool formingChordMovesSounded { true };
+    // A chord (two or more keys on one sample, or still forming) that cannot
+    // be held in one hand beside an older chord's keys still down is fretted
+    // as if those had been let go: it takes their strings where the hand
+    // is, and the notes on the strings it takes end (AculeleEngine::planChord,
+    // reshapeFormingChord, takeHandForChord). A key held on its own keeps
+    // its string. Off, every key that is down keeps its string, and a chord
+    // change played with the keys overlapping is fretted around the old
+    // chord, up the neck.
+    bool chordChangeTakesHand { true };
 };
 
 } // namespace aculele

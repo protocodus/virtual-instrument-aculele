@@ -33,6 +33,10 @@ struct AculeleEngineTestAccess
     {
         return engine.voices_[static_cast<std::size_t>(string)].lastPluckSample;
     }
+    static float releaseSeconds(const AculeleEngine& engine, int string)
+    {
+        return engine.voices_[static_cast<std::size_t>(string)].releaseSeconds;
+    }
 };
 }
 
@@ -276,6 +280,116 @@ int main()
         player.send({ { 0x80, 69, 64 } });
         for (int index = 0; index < 4; ++index)
             check(!player.string(index).keyDown, "a hammer-on left a string held");
+    }
+
+    {
+        // A legato line (each key coming up within 150 ms of the next going
+        // down) stays on the active string up to the 10th fret rather than
+        // climbing past the 12th fret onto an open lower string; ringing
+        // notes overlapped longer than 150 ms stay independent and keep
+        // their strings.
+        for (const bool enable : { true, false })
+        {
+            Player player(Technique::Finger, aculele::Tuning::LowG);
+            auto realism = player.performer->engine().performanceRealism();
+            realism.legatoLines = enable;
+            player.performer->engine().setPerformanceRealism(realism);
+            const std::array<int, 10> line { 64, 65, 67, 69, 71, 72, 74, 76, 77, 79 };
+            int maxFret = 0;
+            int prevNote = -1;
+            for (const int note : line)
+            {
+                player.send({ { 0x90, static_cast<std::uint8_t>(note), 90 } });
+                player.play(0.02);
+                if (prevNote >= 0)
+                    player.send({ { 0x80, static_cast<std::uint8_t>(prevNote), 64 } });
+                player.play(0.23);
+                const int place = player.heldPlace(note);
+                check(place >= 0, "a legato line note found no string");
+                if (place >= 0)
+                    maxFret = std::max(maxFret, place % 100);
+                prevNote = note;
+            }
+            player.send({ { 0x80, static_cast<std::uint8_t>(prevNote), 64 } });
+            if (enable)
+                check(maxFret <= 10, "a legato line left low position up the neck");
+            else
+                check(maxFret >= 12, "legatoLines off no longer climbs the neck");
+        }
+        {
+            Player player(Technique::Finger, aculele::Tuning::LowG);
+            player.send({ { 0x90, 60, 90 } });
+            player.play(0.25);
+            player.send({ { 0x90, 62, 90 } });
+            player.play(0.22);
+            player.send({ { 0x80, 60, 64 } });
+            player.play(0.05);
+            player.send({ { 0x90, 64, 90 } });
+            player.play(0.05);
+            check(player.heldPlace(62) >= 0 && player.heldPlace(64) >= 0,
+                  "a ringing overlap longer than legatoOverlapSeconds took a held string");
+            player.send({ { 0x80, 62, 64 }, { 0x80, 64, 64 } });
+        }
+    }
+
+    {
+        // Overlapped chord changes take the old chord's held strings to keep
+        // the new chord in one hand; with chordChangeTakesHand off, the new
+        // dyad spans six frets around the old held keys.
+        for (const bool takesHand : { true, false })
+        {
+            Player player(Technique::Finger);
+            auto realism = player.performer->engine().performanceRealism();
+            realism.chordChangeTakesHand = takesHand;
+            player.performer->engine().setPerformanceRealism(realism);
+            player.send({ { 0x90, 61, 90 }, { 0x90, 65, 90 } });
+            player.play(0.2);
+            player.send({ { 0x90, 68, 90 }, { 0x90, 76, 90 } });
+            player.play(0.08);
+            const int place68 = player.heldPlace(68);
+            const int place76 = player.heldPlace(76);
+            check(place68 >= 0 && place76 >= 0, "an overlapped chord change dropped a note");
+            const int span = std::abs(place76 % 100 - place68 % 100);
+            if (takesHand)
+                check(place68 == 204 && place76 == 307 && span <= 4
+                          && player.heldPlace(65) < 0,
+                      "chordChangeTakesHand did not fret the new chord in one hand");
+            else
+                check(span > 4 && player.heldPlace(65) >= 0,
+                      "chordChangeTakesHand off did not leave the new chord stretched");
+            player.send({ { 0x80, 61, 64 }, { 0x80, 65, 64 },
+                          { 0x80, 68, 64 }, { 0x80, 76, 64 } });
+            player.play(0.2);
+            for (int index = 0; index < 4; ++index)
+                check(!player.string(index).keyDown, "overlapped chord change left a string held");
+        }
+    }
+
+    {
+        // A rolled chord still forming (notes 10 ms apart, inside the 30 ms
+        // chord window) refrets an already-sounded note and stops its vacated
+        // string in 40 ms; with formingChordMovesSounded off it stays put.
+        for (const bool movesSounded : { true, false })
+        {
+            Player player(Technique::Finger);
+            auto realism = player.performer->engine().performanceRealism();
+            realism.formingChordMovesSounded = movesSounded;
+            player.performer->engine().setPerformanceRealism(realism);
+            player.send({ { 0x90, 68, 90 } });
+            player.play(0.01);
+            player.send({ { 0x90, 76, 90 } });
+            const int place68 = player.heldPlace(68);
+            const int place76 = player.heldPlace(76);
+            if (movesSounded)
+                check(place68 == 204 && place76 == 307
+                          && std::abs(aculele::AculeleEngineTestAccess::releaseSeconds(
+                                          player.performer->engine(), 0) - 0.04f) < 1.0e-5f,
+                      "formingChordMovesSounded did not move the sounded note and stop its string in 40 ms");
+            else
+                check(place68 == 1 && place76 == 307,
+                      "formingChordMovesSounded off moved an already-sounded note");
+            player.send({ { 0x80, 68, 64 }, { 0x80, 76, 64 } });
+        }
     }
 
     if (failures != 0)

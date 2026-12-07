@@ -2143,7 +2143,7 @@ private:
     // A pedal-up's effect on one voice: nothing while another pedal still
     // holds it, else the hand lets it go.
     void letGoUnlessPedalled(Voice& voice, int stringIndex) noexcept;
-    int chooseString(int midiNote) const noexcept;
+    int chooseString(int midiNote, int midiChannel = 1) const noexcept;
     int chooseStringWithoutHand(int midiNote) const noexcept;
     // The fretting hand (see chooseString). Each string remembers the last
     // fretted note it sounded and when a finger last held it there.
@@ -2176,6 +2176,9 @@ private:
         int impossible { 0 };
         int moves { 0 };
         float cost { 0.0f };
+        // Strings of older keys still down that the shape takes
+        // (ShapeSearch::released); none unless a chord change takes the hand.
+        int taken { 0 };
         int misses { 0 };
         int highestFret { 0 };
         int opens { 0 };
@@ -2188,6 +2191,10 @@ private:
         std::array<ShapeNote, stringCount> notes {};
         int count { 0 };
         unsigned movable { 0 };
+        // Strings whose keys went down before this chord and are still
+        // down, treated as let go: they neither hold the hand nor count as
+        // taken from a held key (chordChangeTakesHand).
+        unsigned released { 0 };
         HandWeights weights {};
         StringFrets frets {};
         std::array<int, stringCount> strings {};
@@ -2204,15 +2211,19 @@ private:
                                unsigned pitchClasses,
                                const HandWeights& weights) const noexcept;
     [[nodiscard]] static bool betterShape(const ShapeScore& candidate,
-                                          const ShapeScore& incumbent) noexcept;
+                                          const ShapeScore& incumbent,
+                                          bool handFirst = false) noexcept;
     void searchShape(ShapeSearch& search, int index, unsigned used) const noexcept;
+    [[nodiscard]] bool takeHandForChord(ShapeSearch& search, int midiChannel,
+                                        std::uint64_t since) const noexcept;
     [[nodiscard]] int reshapeFormingChord(int midiNote, int midiChannel,
                                           int chosenString) noexcept;
     void startNote(int stringIndex, int harmonic, int midiNote, float velocity,
                    int midiChannel, int delaySamples, bool strumMember,
                    const PickingGesture* capturedGesture = nullptr,
                    float capturedParallelSign = 1.0f) noexcept;
-    void muteVacatedString(Voice& voice, int stringIndex) noexcept;
+    void muteVacatedString(Voice& voice, int stringIndex,
+                           bool sounded = false) noexcept;
     void rememberFinger(int stringIndex) noexcept;
     void releaseFinger(int stringIndex) noexcept;
     float renderExcitation(Voice& voice) noexcept;
@@ -2372,6 +2383,19 @@ private:
     // 110(1), 2001: a chord's unintended melody lead is 20-30 ms; the same
     // window the plug-in's Gather Chords uses).
     static constexpr float chordWindowSeconds = 0.030f;
+    // How much further, in frets, the nearest free string must take the hand
+    // before a legato line's next note takes its last note's string instead
+    // (chooseString). Half a fret, a stretch's cost: the line leaves its
+    // string only for a free one already under the hand. An ordering choice,
+    // not a figure.
+    static constexpr float legatoReach = 0.5f;
+    // A key let go within this of the next one going down was overlapped,
+    // not left to ring. Pianists overlap successive legato keys, by more as
+    // the tempo slows (Repp, J. Acoust. Soc. Am., doi:10.1121/1.413065;
+    // Jacobs and Bullock). No figure of theirs is taken: the value is
+    // authored, well under Aculele's own shortest demo overlap of 0.652 s
+    // (03-tenor-fluorocarbon-fingerstyle).
+    static constexpr float legatoOverlapSeconds = 0.15f;
     static constexpr float impossibleShapeCost = 1000.0f;
     // The owner's direction (Docs/decisions.md, 2026-10-28), not a
     // measurement: open strings lead a chord's shape only in first
@@ -2574,7 +2598,13 @@ private:
     std::array<bool, midiChannelCount> sustainPedals_ {};
     std::array<std::uint64_t, midiChannelCount> lastNoteOnSample_ {};
     std::array<std::uint64_t, midiChannelCount> chordStartSample_ {};
+    std::array<int, midiChannelCount> chordRunCount_ {};
+    std::array<std::uint64_t, midiChannelCount> priorChordStartSample_ {};
+    std::array<std::uint64_t, midiChannelCount> priorChordEndSample_ {};
+    std::array<bool, midiChannelCount> priorChordSeen_ {};
     std::array<bool, midiChannelCount> noteOnSeen_ {};
+    std::array<std::uint64_t, midiChannelCount> legatoOnsetSample_ {};
+    std::array<bool, midiChannelCount> legatoSeen_ {};
     std::array<HandFinger, stringCount> hand_ {};
     std::array<FingerAnticipation, stringCount> anticipations_ {};
     std::array<int, stringCount> plannedNotes_ {};

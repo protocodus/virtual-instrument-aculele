@@ -5,6 +5,46 @@ the repository's `CLAUDE.md`, and the owner's product decisions. A choice made
 by ear is recorded as made by ear, never written up as though a measurement
 had settled it; an entry settled by a measurement says so and quotes it.
 
+## 2026-12-07 — legato lines and overlapped chord changes stay in one hand, 0.4.72 (A/B set; adopted under the owner's standing rule, not yet heard)
+
+**What was decided.** Ported Acustra's three hand-preserving allocator updates
+(Acustra `1.9.67`–`1.9.69`) to Aculele:
+1. `PerformanceRealism::legatoLines` (Acustra `1.9.67`, not yet chosen by ear
+   in Acustra): when consecutive notes' keys overlap by up to
+   `legatoOverlapSeconds` (`0.15f`, well below Aculele's shortest demo overlap
+   of `0.652 s` on *Tenor Fluorocarbon Fingerstyle*), the next note stays on the
+   preceding string when the nearest free string would stretch further than
+   `legatoReach` (`0.5` frets).
+2. `PerformanceRealism::chordChangeTakesHand` (Acustra `1.9.69`, committed as
+   a candidate with no letter chosen yet in Acustra): an overlapped chord
+   change may take strings held by the outgoing chord when doing so avoids an
+   unnecessary jump or stretch across the ukulele's re-entrant strings.
+3. `PerformanceRealism::formingChordMovesSounded` and the 40 ms vacated-string
+   stop (Acustra `1.9.68`, shipped there under a chord-in-one-hand choice): a
+   rolled chord still forming inside the 30 ms chord window may refret an
+   already-sounded note and stops the vacated string in `0.04 s` (chosen by
+   hand) instead of `0.32 s`.
+
+Because the ukulele's re-entrant G and C strings change which strings are open
+and free relative to guitar, Acustra's sets do not settle this for Aculele.
+
+**Letters.** A: 0.4.71 allocator behaviour (`legatoLines`,
+`chordChangeTakesHand`, `formingChordMovesSounded` all off). B: 0.4.72 as
+shipped (all three on, preserving 0.4.39's `|X|` pick-release polarity via
+`pickReleaseDirection = true`). Rendered through *Low G Tenor* as it loads, at
+48 kHz in 256-sample blocks through `Performer`, 6.5 s, 24-bit stereo:
+- 0.05–2.75 s: overlapped ascending legato scale (`E4..G5`, 20 ms overlap);
+- 3.20–4.10 s: overlapped chord change (`{C#4, F4}` overlapped by `{G#4, E5}`);
+- 4.40–5.30 s: rolled forming chord (`G#4`, `E5` 10 ms apart).
+
+Whole-file RMS is `-26.08 dBFS` for A and `-26.37 dBFS` for B (`+0.291 dB` trim
+applied to B to match A); the matched null residual of B against A is `-6.94 dB`
+(peak difference `-14.20 dBFS`). Saved locally under
+`/tmp/aculele-listening/2026-12-07-hand-legato-chord/` with its `key.md`, not
+committed. All seven preset demos are bit-identical to 0.4.71.
+
+**Chosen.** B, adopted under the owner's standing rule, not yet heard.
+
 ## 2026-11-17 — a played string stops summing its stretch 30 dB down, not 40 dB, 0.4.70 (A/B set; the owner chose B)
 
 **What was decided.** A played string sums its own lengthwise stretch

@@ -4584,7 +4584,13 @@ void AculeleEngine::reset() noexcept
     anticipations_.fill({});
     lastNoteOnSample_.fill(0);
     chordStartSample_.fill(0);
+    chordRunCount_.fill(0);
+    priorChordStartSample_.fill(0);
+    priorChordEndSample_.fill(0);
+    priorChordSeen_.fill(false);
     noteOnSeen_.fill(false);
+    legatoOnsetSample_.fill(0);
+    legatoSeen_.fill(false);
     plannedCount_ = 0;
     controlCounter_ = 0;
     // A reset keeps every design, so one that adopts no new string, body
@@ -10455,10 +10461,12 @@ void AculeleEngine::writePickRelease(StringLoop& loop, int length, float height,
     // A hump of the majority polarity, X >= 0, is the solve unchanged; with
     // X < 0 the cross term is taken as |X|, which adds its energy a little
     // short (0.5 dB of the hump's at X/sqrt(share D V) = 0.03) but continuous.
-    const auto solvedHump = [] (double added, double cross, double velocity)
+    const bool keepPolarity = performanceRealism_.pickReleaseDirection;
+    const auto solvedHump = [keepPolarity] (double added, double cross, double velocity)
     {
-        return added
+        const double magnitude = added
             / (math::Abs(cross) + math::Sqrt(cross * cross + added * velocity));
+        return keepPolarity || cross >= 0.0 ? magnitude : -magnitude;
     };
     // The share is solved on the 48 kHz grid at every host rate. The waves
     // are continuous, so the hump's height over the rest's is a property of
@@ -10823,7 +10831,7 @@ float AculeleEngine::shapeCost(const StringFrets& shapeFrets,
         ? impossibleShapeCost : best;
 }
 
-int AculeleEngine::chooseString(int midiNote) const noexcept
+int AculeleEngine::chooseString(int midiNote, int midiChannel) const noexcept
 {
     // A note repeated after its key came up is replucked on the string still
     // sounding it, as a guitarist does, rather than hopping to whichever free
@@ -10898,6 +10906,47 @@ int AculeleEngine::chooseString(int midiNote) const noexcept
             bestFret = fret;
             bestRinging = ringing;
             bestOrder = voice.startOrder;
+        }
+    }
+    if (best >= 0 && !bestSteal && performanceRealism_.legatoLines
+        && midiChannel >= 1 && midiChannel <= midiChannelCount)
+    {
+        const auto channelIndex = static_cast<std::size_t>(midiChannel - 1);
+        if (legatoSeen_[channelIndex])
+        {
+            int last = -1;
+            for (int string = 0; string < stringCount; ++string)
+            {
+                const auto& voice = voices_[static_cast<std::size_t>(string)];
+                if (voice.played && voice.keyDown && !voice.chordFill
+                    && voice.midiChannel == midiChannel
+                    && (last < 0 || voice.startOrder
+                        > voices_[static_cast<std::size_t>(last)].startOrder))
+                    last = string;
+            }
+            if (last >= 0)
+            {
+                const auto& voice = voices_[static_cast<std::size_t>(last)];
+                const int fret = midiNote - voice.openMidi;
+                const int interval = midiNote >= voice.midiNote
+                    ? midiNote - voice.midiNote : voice.midiNote - midiNote;
+                const auto chordWindow = static_cast<std::uint64_t>(
+                    static_cast<double>(chordWindowSeconds) * sampleRate_);
+                if (fret >= 0 && fret <= fretCount && interval >= 1
+                    && interval <= handStretchSpan
+                    && legatoOnsetSample_[channelIndex] == voice.onsetSample
+                    && voice.harmonic == 1 && voice.ownerCount == 1
+                    && voice.attackFired
+                    && sampleClock_ - voice.onsetSample > chordWindow)
+                {
+                    StringFrets frets {};
+                    frets.fill(-1);
+                    frets[static_cast<std::size_t>(last)] = fret;
+                    const float cost = shapeCost(frets, 0u, weights);
+                    if (bestCost - cost >= legatoReach)
+                        return last;
+                }
+            }
         }
     }
     return best;
@@ -11027,7 +11076,22 @@ void AculeleEngine::noteOn(int midiNote, float velocity, int midiChannel,
     const auto channelIndex = static_cast<std::size_t>(midiChannel - 1);
     if (!noteOnSeen_[channelIndex]
         || sampleClock_ - lastNoteOnSample_[channelIndex] > chordWindow)
+    {
+        if (chordRunCount_[channelIndex] >= 2)
+        {
+            priorChordStartSample_[channelIndex] = chordStartSample_[channelIndex];
+            priorChordEndSample_[channelIndex] = lastNoteOnSample_[channelIndex];
+            priorChordSeen_[channelIndex] = true;
+        }
         chordStartSample_[channelIndex] = sampleClock_;
+        chordRunCount_[channelIndex] = 0;
+    }
+    bool keyAlreadyDown = false;
+    for (const auto& voice : voices_)
+        keyAlreadyDown = keyAlreadyDown || (voice.played && voice.keyDown && !voice.chordFill
+            && voice.midiNote == midiNote && voice.midiChannel == midiChannel);
+    if (!keyAlreadyDown)
+        ++chordRunCount_[channelIndex];
     lastNoteOnSample_[channelIndex] = sampleClock_;
     noteOnSeen_[channelIndex] = true;
 
@@ -11123,7 +11187,8 @@ void AculeleEngine::noteOn(int midiNote, float velocity, int midiChannel,
         // controller's notes are placed as they always were.
         if (string < 0)
             string = isLowerZoneMember(midiChannel)
-                ? chooseStringWithoutHand(midiNote) : chooseString(midiNote);
+                ? chooseStringWithoutHand(midiNote)
+                : chooseString(midiNote, midiChannel);
         if (string >= 0 && !planned && !isLowerZoneMember(midiChannel))
             string = reshapeFormingChord(midiNote, midiChannel, string);
         // Outside the fretted range (canSound) the guitar answers nothing.
@@ -11467,17 +11532,22 @@ void AculeleEngine::releaseFinger(int stringIndex) noexcept
 }
 
 bool AculeleEngine::betterShape(const ShapeScore& candidate,
-                                const ShapeScore& incumbent) noexcept
+                                const ShapeScore& incumbent,
+                                bool handFirst) noexcept
 {
     constexpr float tie = 1.0e-4f;
     if (candidate.steals != incumbent.steals)
         return candidate.steals < incumbent.steals;
     if (candidate.impossible != incumbent.impossible)
         return candidate.impossible < incumbent.impossible;
+    if (handFirst && math::Abs(candidate.cost - incumbent.cost) > tie)
+        return candidate.cost < incumbent.cost;
     if (candidate.moves != incumbent.moves)
         return candidate.moves < incumbent.moves;
     if (math::Abs(candidate.cost - incumbent.cost) > tie)
         return candidate.cost < incumbent.cost;
+    if (candidate.taken != incumbent.taken)
+        return candidate.taken < incumbent.taken;
     if (candidate.misses != incumbent.misses)
         return candidate.misses < incumbent.misses;
     // Open strings lead only in first position (firstPositionFret). A shape
@@ -11514,7 +11584,9 @@ void AculeleEngine::searchShape(ShapeSearch& search, int index,
             const int string = search.strings[static_cast<std::size_t>(note)];
             const auto& voice = voices_[static_cast<std::size_t>(string)];
             const int fret = search.frets[static_cast<std::size_t>(string)];
-            if (voice.played && voice.keyDown && string != shapeNote.current
+            if (((search.released >> string) & 1u) != 0u)
+                ++score.taken;
+            else if (voice.played && voice.keyDown && string != shapeNote.current
                 && ((search.movable >> string) & 1u) == 0u)
                 ++score.steals;
             if (shapeNote.current >= 0 && string != shapeNote.current)
@@ -11549,9 +11621,10 @@ void AculeleEngine::searchShape(ShapeSearch& search, int index,
                 score.highestFret = std::max(score.highestFret, fret);
             }
         }
-        score.cost = shapeCost(withFill, search.movable, search.weights);
+        score.cost = shapeCost(withFill, search.movable | search.released,
+                               search.weights);
         score.impossible = score.cost >= impossibleShapeCost ? 1 : 0;
-        if (!search.found || betterShape(score, search.best))
+        if (!search.found || betterShape(score, search.best, search.released != 0u))
         {
             search.best = score;
             search.bestStrings = search.strings;
@@ -11575,6 +11648,61 @@ void AculeleEngine::searchShape(ShapeSearch& search, int index,
         searchShape(search, index + 1, used | (1u << string));
         search.frets[static_cast<std::size_t>(string)] = -1;
     }
+}
+
+bool AculeleEngine::takeHandForChord(ShapeSearch& search, int midiChannel,
+                                     std::uint64_t since) const noexcept
+{
+    if (!performanceRealism_.chordChangeTakesHand)
+        return false;
+    const auto olderKey = [&] (int string)
+    {
+        const auto& voice = voices_[static_cast<std::size_t>(string)];
+        if (!voice.played || !voice.keyDown || voice.harmonic != 1
+            || voice.mpeMember || voice.midiChannel != midiChannel
+            || voice.onsetSample >= since
+            || ((search.movable >> string) & 1u) != 0u)
+            return false;
+        for (int index = 0; index < search.count; ++index)
+            if (search.notes[static_cast<std::size_t>(index)].current == string)
+                return false;
+        return true;
+    };
+    const auto channelIndex = static_cast<std::size_t>(midiChannel - 1);
+    std::uint64_t first = 0, last = 0;
+    if (noteOnSeen_[channelIndex] && chordRunCount_[channelIndex] >= 2
+        && chordStartSample_[channelIndex] < since)
+    {
+        first = chordStartSample_[channelIndex];
+        last = lastNoteOnSample_[channelIndex];
+    }
+    else if (priorChordSeen_[channelIndex]
+             && priorChordStartSample_[channelIndex] < since)
+    {
+        first = priorChordStartSample_[channelIndex];
+        last = priorChordEndSample_[channelIndex];
+    }
+    else
+        return false;
+    unsigned older = 0u;
+    for (int string = 0; string < stringCount; ++string)
+    {
+        const auto onset = voices_[static_cast<std::size_t>(string)].onsetSample;
+        if (olderKey(string) && onset >= first && onset <= last)
+            older |= 1u << string;
+    }
+    if (older == 0u)
+        return false;
+    ShapeSearch change = search;
+    change.released = older;
+    change.frets.fill(-1);
+    change.best = {};
+    change.found = false;
+    searchShape(change, 0, 0u);
+    if (!change.found || change.best.impossible != 0 || change.best.steals != 0)
+        return false;
+    search = change;
+    return true;
 }
 
 // A chord that arrives on one sample is fretted as one shape. The notes are
@@ -11646,6 +11774,8 @@ void AculeleEngine::planChord(const int* midiNotes, int count,
     searchShape(search, 0, 0u);
     if (!search.found)
         return;
+    if (search.best.impossible != 0 || search.best.steals != 0)
+        static_cast<void>(takeHandForChord(search, midiChannel, sampleClock_));
     // The latest complete hand shape replaces this channel's former touch,
     // even when some old keys remain down. New crossed contacts are attached
     // after the plan's noteOns, by the performer.
@@ -11721,7 +11851,8 @@ int AculeleEngine::reshapeFormingChord(int midiNote, int midiChannel,
         ShapeNote note {};
         note.midiNote = voice.midiNote;
         note.current = string;
-        note.fixed = voice.attackFired;
+        note.fixed = voice.attackFired && (voice.repluckPending
+            || !performanceRealism_.formingChordMovesSounded);
         search.notes[static_cast<std::size_t>(search.count++)] = note;
         search.movable |= 1u << string;
     }
@@ -11731,7 +11862,9 @@ int AculeleEngine::reshapeFormingChord(int midiNote, int midiChannel,
     incoming.midiNote = midiNote;
     search.notes[static_cast<std::size_t>(search.count++)] = incoming;
     searchShape(search, 0, 0u);
-    if (!search.found || search.best.impossible != 0 || search.best.steals != 0)
+    if ((!search.found || search.best.impossible != 0 || search.best.steals != 0)
+        && !takeHandForChord(search, midiChannel,
+            chordStartSample_[static_cast<std::size_t>(midiChannel - 1)]))
         return chosenString;
     const int incomingString = search.bestStrings[
         static_cast<std::size_t>(search.count - 1)];
@@ -11821,13 +11954,20 @@ int AculeleEngine::reshapeFormingChord(int midiNote, int midiChannel,
     }
     for (int string = 0; string < stringCount; ++string)
         if (((vacated >> string) & 1u) != 0u && ((taken >> string) & 1u) == 0u)
-            muteVacatedString(voices_[static_cast<std::size_t>(string)], string);
+        {
+            auto& left = voices_[static_cast<std::size_t>(string)];
+            muteVacatedString(left, string, left.attackFired);
+        }
     return incomingString;
 }
 
 // A finger that leaves a string for another damps what it leaves behind
 // with the hand loss a released fretted note already has, open or not.
-void AculeleEngine::muteVacatedString(Voice& voice, int stringIndex) noexcept
+// A string that had just sounded a forming chord's note (sounded) is stopped
+// in 40 ms instead: its note is being plucked again on another string, and
+// rung on for the usual 0.32 s the two would sound together.
+void AculeleEngine::muteVacatedString(Voice& voice, int stringIndex,
+                                      bool sounded) noexcept
 {
     voice.releaseJoinPending = false;
     voice.releaseJoinRemainingBeats = 0.0;
@@ -11837,11 +11977,23 @@ void AculeleEngine::muteVacatedString(Voice& voice, int stringIndex) noexcept
     constexpr float releaseSeconds = 0.32f;
     voice.releaseSeconds = releaseSeconds;
     voice.releaseDamping = handDamping(releaseSeconds, loopFundamental(voice));
+    // Authored 0.08 s damping hold beyond releaseSeconds; beginGestureDamping is
+    // called before the optional 0.04 s override below to match Acustra 1.9.68.
     voice.returnSamples = static_cast<int>(
         (releaseSeconds + 0.08f) * static_cast<float>(sampleRate_));
     beginGestureDamping(voice);
     if (targetParameters_.releaseNoise > 0.0f)
         startReleaseNoise(voice, voice.fret > 0 && voice.harmonic <= 1);
+    if (sounded)
+    {
+        // Authored 40 ms quick stop (chosen by hand) so a moved chord note
+        // clears cleanly without overlapping for 0.32 s.
+        constexpr float stopSeconds = 0.04f;
+        voice.releaseSeconds = stopSeconds;
+        voice.releaseDamping = handDamping(stopSeconds, loopFundamental(voice));
+        voice.returnSamples = static_cast<int>(
+            (stopSeconds + 0.08f) * static_cast<float>(sampleRate_));
+    }
 }
 
 int AculeleEngine::heldString(int midiNote, int midiChannel) const noexcept
@@ -12280,6 +12432,34 @@ void AculeleEngine::releaseKey(int midiNote, int midiChannel,
 {
     if (midiChannel < 1 || midiChannel > midiChannelCount)
         return;
+    {
+        int newest = -1;
+        int released = -1;
+        for (int string = 0; string < stringCount; ++string)
+        {
+            const auto& voice = voices_[static_cast<std::size_t>(string)];
+            if (!voice.played || !voice.keyDown || voice.chordFill
+                || voice.midiChannel != midiChannel)
+                continue;
+            int& slot = voice.midiNote == midiNote ? released : newest;
+            if (slot < 0 || voice.startOrder
+                    > voices_[static_cast<std::size_t>(slot)].startOrder)
+                slot = string;
+        }
+        const auto window = static_cast<std::uint64_t>(
+            static_cast<double>(legatoOverlapSeconds) * sampleRate_);
+        if (newest >= 0
+            && (released < 0 || voices_[static_cast<std::size_t>(released)].startOrder
+                    < voices_[static_cast<std::size_t>(newest)].startOrder)
+            && sampleClock_ - voices_[static_cast<std::size_t>(newest)].onsetSample
+                <= window)
+        {
+            const auto channelIndex = static_cast<std::size_t>(midiChannel - 1);
+            legatoOnsetSample_[channelIndex]
+                = voices_[static_cast<std::size_t>(newest)].onsetSample;
+            legatoSeen_[channelIndex] = true;
+        }
+    }
     int candidateIndex = -1;
     for (int string = 0; string < stringCount; ++string)
     {
@@ -13095,7 +13275,8 @@ void AculeleEngine::anticipateNoteOn(int midiNote, int midiChannel, int samplesA
                 voice.keyDown = false;
         }
         string = isLowerZoneMember(midiChannel)
-            ? chooseStringWithoutHand(midiNote) : chooseString(midiNote);
+            ? chooseStringWithoutHand(midiNote)
+            : chooseString(midiNote, midiChannel);
         for (int index = 0; index < stringCount; ++index)
             voices_[static_cast<std::size_t>(index)].keyDown
                 = keyDown[static_cast<std::size_t>(index)];

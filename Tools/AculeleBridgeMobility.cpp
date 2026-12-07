@@ -36,7 +36,7 @@ namespace aculele
 {
 struct AculeleEngineTestAccess
 {
-    static std::complex<float> mobility(const AculeleEngine& engine, float hz, int string)
+    static protocodus::dsp::math::Complex mobility(const AculeleEngine& engine, float hz, int string)
     {
         return engine.bridgePortMobility(hz, string).normal;
     }
@@ -64,7 +64,7 @@ double meanConductance(const aculele::AculeleEngine& engine, int string, double 
     for (int i = 0; i < points; ++i)
     {
         const double hz = low * std::pow(high / low, (i + 0.5) / points);
-        sum += aculele::AculeleEngineTestAccess::mobility(engine, static_cast<float>(hz), string).real();
+        sum += aculele::AculeleEngineTestAccess::mobility(engine, static_cast<float>(hz), string).Real();
     }
     return sum / points;
 }
@@ -98,7 +98,7 @@ int main(int argc, char** argv)
         {
             const double hz = 50.0 * std::pow(8000.0 / 50.0, i / 600.0);
             const auto y = aculele::AculeleEngineTestAccess::mobility(*engine, static_cast<float>(hz), string);
-            std::printf("%.2f %.6e %.6e\n", hz, static_cast<double>(y.real()), static_cast<double>(y.imag()));
+            std::printf("%.2f %.6e %.6e\n", hz, y.Real(), y.Imag());
         }
         return 0;
     }

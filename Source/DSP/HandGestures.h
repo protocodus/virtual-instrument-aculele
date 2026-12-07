@@ -1,8 +1,10 @@
 #pragma once
 
+#include "ProtocodusDSP/Math/Builtins.h"
+#include "ProtocodusDSP/Math/FastMath.h"
+
 #include <algorithm>
 #include <array>
-#include <cmath>
 #include <cstdint>
 
 namespace aculele
@@ -37,7 +39,7 @@ public:
     bool trigger(HandGesture gesture, float velocity, int channel, double rate) noexcept
     {
         const auto index = static_cast<std::size_t>(gesture);
-        if (index >= profiles.size() || !std::isfinite(velocity) || velocity <= 0.0f)
+        if (index >= profiles.size() || !protocodus::dsp::math::IsFinite(velocity) || velocity <= 0.0f)
             return false;
 
         const auto& profile = profiles[index];
@@ -79,7 +81,7 @@ public:
         const double a = contact.lowPole, b = contact.highPole;
         const double energy = a / (2.0 - a) + b / (2.0 - b)
             - 2.0 * a * b / (a + b - a * b);
-        contact.noiseGain = static_cast<float>(std::sqrt(3.0 / energy));
+        contact.noiseGain = static_cast<float>(protocodus::dsp::math::Sqrt(3.0 / energy));
         return true;
     }
 
@@ -140,7 +142,7 @@ private:
 
     static float pole(float hz, double rate) noexcept
     {
-        return static_cast<float>(1.0 - std::exp(-6.283185307179586 * hz / rate));
+        return static_cast<float>(1.0 - protocodus::dsp::math::Exp(-6.283185307179586 * hz / rate));
     }
 
     static float pulse(int age, int samples) noexcept

@@ -13,12 +13,13 @@
 #include "OutputStage.h"
 #include "PerformanceRealism.h"
 #include "ProtocodusDSP/Circuits/PiezoPreamp.h"
+#include "ProtocodusDSP/Filters/SecondOrderAllpass.h"
+#include "ProtocodusDSP/Math/Complex.h"
 #include "ProtocodusDSP/Reverbs/AcousticCaptureRoom.h"
 
 #include <array>
 #include <algorithm>
 #include <cassert>
-#include <complex>
 #include <cstddef>
 #include <cstdint>
 #include <utility>
@@ -809,25 +810,18 @@ private:
         void reset() noexcept { state = previousInput = 0.0f; }
     };
 
-    struct SecondOrderAllpass
+    struct SecondOrderAllpass : protocodus::dsp::filters::SecondOrderAllpass<float>
     {
-        float x1 { 0.0f };
-        float x2 { 0.0f };
-        float y1 { 0.0f };
-        float y2 { 0.0f };
         float process(float input, float a1, float a2) noexcept
         {
             // H(1)=1: a constant travelling potential is an arbitrary
             // displacement reference, even while dispersion is retuned.
-            // Difference form keeps that invariant exact in float.
-            const float output = x2 + a1 * (x1 - y1) + a2 * (input - y2);
-            x2 = x1;
-            x1 = input;
-            y2 = y1;
-            y1 = output;
-            return output;
+            // The inherited difference form keeps that invariant exact in
+            // float, and its < 1e-20f state flush (~-400 dB, well below float
+            // rounding noise and idle flush) prevents feedback subnormals.
+            return Process(input, a1, a2);
         }
-        void reset() noexcept { x1 = x2 = y1 = y2 = 0.0f; }
+        void reset() noexcept { Reset(); }
     };
 
     struct FixedDerivative
@@ -1985,9 +1979,9 @@ private:
     // The last two are zero wherever rocking was not measured.
     struct PortMobility
     {
-        std::complex<float> normal {};
-        std::complex<float> transfer {};
-        std::complex<float> parallel {};
+        protocodus::dsp::math::Complex normal {};
+        protocodus::dsp::math::Complex transfer {};
+        protocodus::dsp::math::Complex parallel {};
         bool valid { false };
     };
     [[nodiscard]] PortMobility bridgePortMobility(float frequency,

@@ -21,6 +21,14 @@
 #define ACULELE_GUITAR_CAPTURE_CONTOUR 0
 #endif
 
+#include "ProtocodusDSP/Control/Smoother.h"
+#include "ProtocodusDSP/Filters/SecondOrderAllpass.h"
+#include "ProtocodusDSP/Filters/StringLoss.h"
+#include "ProtocodusDSP/Filters/Thiran.h"
+#include "ProtocodusDSP/Math/Builtins.h"
+#include "ProtocodusDSP/Math/Complex.h"
+#include "ProtocodusDSP/Math/FastMath.h"
+
 #include <algorithm>
 #include <cassert>
 #if __has_include(<cfenv>)
@@ -29,9 +37,9 @@
 #else
 #define ACULELE_HAS_FLOATING_POINT_ENVIRONMENT 0
 #endif
+#if !defined(PH_LIBCPP_NO_LONG_DOUBLE_MATH)
 #include <cmath>
-#include <complex>
-#include <cstring>
+#endif
 #include <limits>
 
 // Keeps a rarely taken path's body out of the per-sample loop that calls it,
@@ -97,268 +105,9 @@ private:
     std::size_t size_ {};
 };
 
-// The Rack Extension toolchain compiles with -ffreestanding -fno-builtin, so
-// there std::abs, std::isfinite, std::floor, std::sqrt and std::copysign on a
-// float or double are out-of-line library calls (fabsf, __fpclassifyf, a
-// bit-serial software sqrtf, ...), several per body mode and string per
-// sample. Each is an exactly specified IEEE operation - no rounding choice
-// is left to the library - so the compiler builtins, which lower to the
-// instruction, return the same bits on every toolchain. MSVC keeps std.
-// Only real scalars are accepted: a complex or integer argument does not
-// convert, so it cannot silently change meaning here.
-namespace exact
-{
-#if defined(__clang__) || defined(__GNUC__)
-inline float abs(float value) noexcept { return __builtin_fabsf(value); }
-inline double abs(double value) noexcept { return __builtin_fabs(value); }
-inline bool isfinite(float value) noexcept { return __builtin_isfinite(value); }
-inline bool isfinite(double value) noexcept { return __builtin_isfinite(value); }
-inline float floor(float value) noexcept { return __builtin_floorf(value); }
-inline double floor(double value) noexcept { return __builtin_floor(value); }
-inline float sqrt(float value) noexcept { return __builtin_sqrtf(value); }
-inline double sqrt(double value) noexcept { return __builtin_sqrt(value); }
-inline float copysign(float magnitude, float sign) noexcept
-{
-    return __builtin_copysignf(magnitude, sign);
-}
-#else
-inline float abs(float value) noexcept { return std::abs(value); }
-inline double abs(double value) noexcept { return std::abs(value); }
-inline bool isfinite(float value) noexcept { return std::isfinite(value); }
-inline bool isfinite(double value) noexcept { return std::isfinite(value); }
-inline float floor(float value) noexcept { return std::floor(value); }
-inline double floor(double value) noexcept { return std::floor(value); }
-inline float sqrt(float value) noexcept { return std::sqrt(value); }
-inline double sqrt(double value) noexcept { return std::sqrt(value); }
-inline float copysign(float magnitude, float sign) noexcept
-{
-    return std::copysign(magnitude, sign);
-}
-#endif
-// The bits of a float, for keys that must tell -0 from +0 and a NaN from
-// itself; the builtin keeps the copy inline under -fno-builtin.
-inline std::uint32_t bits(float value) noexcept
-{
-    std::uint32_t result;
-#if defined(__clang__) || defined(__GNUC__)
-    __builtin_memcpy(&result, &value, sizeof(result));
-#else
-    std::memcpy(&result, &value, sizeof(result));
-#endif
-    return result;
-}
-// std::complex<float> division. Under the Jukebox SDK its libc++ divides
-// with logb/scalbn scaling through five out-of-line calls; divide() is that
-// algorithm with the calls inlined - newlib's scalbnf replicated below, and
-// logbf, fmaxf and fabsf, which are exact for the normal divisors it takes -
-// and hands anything else (a non-finite part, a zero or subnormal divisor, a
-// NaN result) back to the library, so every result is the library's own.
-// Tests/cpu/SdkComplexDivisionFuzz.cpp in the Rack Extension checks it
-// against the SDK's compiled code. Other toolchains keep std's division.
-#if defined(JUKEBOX_SDK) && (defined(__clang__) || defined(__GNUC__))
-inline float fromBits(std::uint32_t value) noexcept
-{
-    float result;
-    __builtin_memcpy(&result, &value, sizeof(result));
-    return result;
-}
-
-// newlib libm/common/sf_scalbn.c, which the SDK's libc links, bit for bit.
-// Its notice, which it asks to be preserved:
-// ====================================================
-// Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
-//
-// Developed at SunPro, a Sun Microsystems, Inc. business.
-// Permission to use, copy, modify, and distribute this
-// software is freely granted, provided that this notice
-// is preserved.
-// ====================================================
-inline float sdkScalbn(float x, int n) noexcept
-{
-    constexpr float two25 = 3.355443200e+07f;
-    constexpr float twom25 = 2.9802322388e-08f;
-    constexpr float huge = 1.0e+30f;
-    constexpr float tiny = 1.0e-30f;
-    std::uint32_t ix = bits(x);
-    int k = static_cast<int>((ix & 0x7f800000u) >> 23);
-    if (k == 0)
-    {
-        if ((ix & 0x7fffffffu) == 0)
-            return x;
-        x *= two25;
-        ix = bits(x);
-        k = static_cast<int>((ix & 0x7f800000u) >> 23) - 25;
-        if (n < -50000)
-            return tiny * x;
-    }
-    if (k == 0xff)
-        return x + x;
-    k += n;
-    if (k > 0xfe)
-        return huge * __builtin_copysignf(huge, x);
-    if (k > 0)
-        return fromBits((ix & 0x807fffffu) | (static_cast<std::uint32_t>(k) << 23));
-    // FLT_SMALLEST_EXP: below it newlib flushes to zero rather than round.
-    if (k < -22)
-        return n > 50000 ? huge * __builtin_copysignf(huge, x)
-                         : tiny * __builtin_copysignf(tiny, x);
-    k += 25;
-    return fromBits((ix & 0x807fffffu) | (static_cast<std::uint32_t>(k) << 23)) * twom25;
-}
-
-inline std::complex<float> divide(const std::complex<float>& z,
-                                  const std::complex<float>& w) noexcept
-{
-    const float a = z.real();
-    const float b = z.imag();
-    float c = w.real();
-    float d = w.imag();
-    const std::uint32_t scale = bits(__builtin_fmaxf(__builtin_fabsf(c), __builtin_fabsf(d)));
-    if (!__builtin_isfinite(a) || !__builtin_isfinite(b) || !__builtin_isfinite(c)
-        || !__builtin_isfinite(d) || scale < 0x00800000u || scale >= 0x7f800000u)
-        return z / w;
-    // logb of a normal float is its unbiased exponent.
-    const int ilogbw = static_cast<int>(scale >> 23) - 127;
-    c = sdkScalbn(c, -ilogbw);
-    d = sdkScalbn(d, -ilogbw);
-    const float denominator = c * c + d * d;
-    const float x = sdkScalbn((a * c + b * d) / denominator, -ilogbw);
-    const float y = sdkScalbn((b * c - a * d) / denominator, -ilogbw);
-    if (__builtin_isnan(x) && __builtin_isnan(y))
-        return z / w;
-    return { x, y };
-}
-
-// The double path uses the SDK's identical complex division arithmetic.
-// Scaling a normal value to another normal value only changes its exponent,
-// without rounding. Zero keeps its sign. Every exceptional, subnormal, or
-// out-of-range scaling case is delegated to the SDK's complete algorithm.
-inline std::uint64_t doubleBits(double value) noexcept
-{
-    std::uint64_t result;
-    __builtin_memcpy(&result, &value, sizeof(result));
-    return result;
-}
-
-inline bool scaleNormalOrZero(double& value, int shift) noexcept
-{
-    const std::uint64_t word = doubleBits(value);
-    if ((word & 0x7fffffffffffffffull) == 0)
-        return true;
-    const int exponent = static_cast<int>((word >> 52) & 0x7ffu);
-    const int shifted = exponent + shift;
-    if (exponent == 0 || exponent == 0x7ff || shifted <= 0 || shifted >= 0x7ff)
-        return false;
-    const std::uint64_t result = (word & 0x800fffffffffffffull)
-        | (static_cast<std::uint64_t>(shifted) << 52);
-    __builtin_memcpy(&value, &result, sizeof(value));
-    return true;
-}
-
-inline std::complex<double> divide(const std::complex<double>& z,
-                                   const std::complex<double>& w) noexcept
-{
-    const double a = z.real(), b = z.imag();
-    double c = w.real(), d = w.imag();
-    const std::uint64_t magnitude = std::max(doubleBits(c) & 0x7fffffffffffffffull,
-                                            doubleBits(d) & 0x7fffffffffffffffull);
-    if (!__builtin_isfinite(a) || !__builtin_isfinite(b)
-        || magnitude < 0x0010000000000000ull || magnitude >= 0x7ff0000000000000ull)
-        return z / w;
-    const int exponent = static_cast<int>(magnitude >> 52) - 1023;
-    if (!scaleNormalOrZero(c, -exponent) || !scaleNormalOrZero(d, -exponent))
-        return z / w;
-    const double denominator = c * c + d * d;
-    double x = (a * c + b * d) / denominator;
-    double y = (b * c - a * d) / denominator;
-    if (!scaleNormalOrZero(x, -exponent) || !scaleNormalOrZero(y, -exponent))
-        return z / w;
-    return { x, y };
-}
-
-
-inline double doubleFromBits(std::uint64_t word) noexcept
-{
-    double result;
-    __builtin_memcpy(&result, &word, sizeof(result));
-    return result;
-}
-
-// The SDK's newlib hypot uses this compensated split before its software
-// square root. Keep its two branches and operation order, but use the
-// correctly rounded instruction for sqrt. Restrict the inline path to its
-// unscaled normal range; the library retains all special and scaling cases.
-// The Sun Microsystems permission notice above applies to this algorithm.
-inline double magnitude(const std::complex<double>& value) noexcept
-{
-    if (__builtin_flt_rounds() != 1)
-        return std::abs(value);
-    std::uint64_t aWord = doubleBits(value.real()) & 0x7fffffffffffffffull;
-    std::uint64_t bWord = doubleBits(value.imag()) & 0x7fffffffffffffffull;
-    std::uint32_t ha = static_cast<std::uint32_t>(aWord >> 32);
-    std::uint32_t hb = static_cast<std::uint32_t>(bWord >> 32);
-    if (hb > ha)
-    {
-        std::swap(ha, hb);
-        std::swap(aWord, bWord);
-    }
-    if (ha > 0x5f300000u || hb < 0x20b00000u)
-        return std::abs(value);
-    const double a = doubleFromBits(aWord), b = doubleFromBits(bWord);
-    if (ha - hb > 0x03c00000u)
-        return a + b;
-    const double w = a - b;
-    if (w > b)
-    {
-        const double t1 = doubleFromBits(static_cast<std::uint64_t>(ha) << 32);
-        const double t2 = a - t1;
-        return exact::sqrt(t1 * t1 - (b * (-b) - t2 * (a + t1)));
-    }
-    const double twiceA = a + a;
-    const double y1 = doubleFromBits(static_cast<std::uint64_t>(hb) << 32);
-    const double y2 = b - y1;
-    const double t1 = doubleFromBits(static_cast<std::uint64_t>(ha + 0x00100000u) << 32);
-    const double t2 = twiceA - t1;
-    return exact::sqrt(y1 * t1 - (w * (-w) - (y2 * t1 + b * t2)));
-}
-
-inline std::complex<double> complexSqrt(const std::complex<double>& value) noexcept
-{
-    if (__builtin_flt_rounds() != 1
-        || !exact::isfinite(value.real()) || !exact::isfinite(value.imag()))
-        return std::sqrt(value);
-    // This is libc++'s finite complex sqrt expression, with its scalar sqrt
-    // and hypot computed above; polar and arg keep the SDK's own routines.
-    return std::polar(exact::sqrt(magnitude(value)), std::arg(value) / 2.0);
-}
-
-#else
-inline std::complex<float> divide(const std::complex<float>& z,
-                                  const std::complex<float>& w) noexcept
-{
-    return z / w;
-}
-inline std::complex<double> divide(const std::complex<double>& z,
-                                   const std::complex<double>& w) noexcept
-{
-    return z / w;
-}
-
-inline double magnitude(const std::complex<double>& value) noexcept
-{
-    return std::abs(value);
-}
-inline std::complex<double> complexSqrt(const std::complex<double>& value) noexcept
-{
-    return std::sqrt(value);
-}
-
-#endif
-template <typename T> void abs(T) = delete;
-template <typename T> void isfinite(T) = delete;
-template <typename T> void floor(T) = delete;
-template <typename T> void sqrt(T) = delete;
-} // namespace exact
+namespace math = protocodus::dsp::math;
+namespace filters = protocodus::dsp::filters;
+namespace control = protocodus::dsp::control;
 } // namespace
 } // namespace aculele
 
@@ -440,8 +189,9 @@ constexpr float stringsReference = 1.8637f * 1.97f;
 // angle in radians; initialisePluck says where both come from.
 float pluckNormalShare(float touch, float angle = 0.0f) noexcept
 {
-    const float released = std::sin(
-        std::asin(exact::sqrt(0.30f - 0.08f * touch)) + angle);
+    const float released = static_cast<float>(math::Sin(
+        math::Asin(static_cast<double>(math::Sqrt(0.30f - 0.08f * touch)))
+        + static_cast<double>(angle)));
     return released * released;
 }
 static_assert(detail::measuredSteelBodyModes.size() <= ACULELE_BODY_MODE_COUNT);
@@ -516,7 +266,7 @@ float anchorDetune(const AnchorTransform& anchor, float frequency) noexcept
         --nearest;
     const float alternating = (nearest & 1) == 0 ? 1.0f : -1.0f;
     return 1.0f + alternating * anchor.asymmetry
-        / exact::sqrt(static_cast<float>(nearest + 1));
+        / math::Sqrt(static_cast<float>(nearest + 1));
 }
 
 // Body outline and cavity, in metres: lower-bout width, body length, mean
@@ -629,7 +379,7 @@ float helmholtzFrequency(const BodyGeometry& body) noexcept
     const float area = pi * radius * radius;
     const float neck = 0.003f + 1.7f * radius;
     return soundSpeed / twoPi
-        * exact::sqrt(area / (body.volume() * neck));
+        * math::Sqrt(area / (body.volume() * neck));
 }
 
 LowBodyPair coupledLowBodyPair(float plateFrequency, float cavitySpringFrequency,
@@ -640,7 +390,7 @@ LowBodyPair coupledLowBodyPair(float plateFrequency, float cavitySpringFrequency
     const double wh = twoPi * helmholtz;
     const double sum = wp0 * wp0 + wa * wa + wh * wh;
     const double product = wp0 * wp0 * wh * wh;
-    const double discriminant = exact::sqrt(std::max(sum * sum - 4.0 * product, 0.0));
+    const double discriminant = math::Sqrt(std::max(sum * sum - 4.0 * product, 0.0));
     const double lambdas[] { 0.5 * (sum - discriminant), 0.5 * (sum + discriminant) };
     LowBodyPair pair {};
     float* frequencies[] { &pair.a0Frequency, &pair.t1Frequency };
@@ -652,16 +402,16 @@ LowBodyPair coupledLowBodyPair(float plateFrequency, float cavitySpringFrequency
         // Second row of (K - lambda M) phi = 0 with the hole part taken as 1:
         // phi_p + (1 - lambda/wh^2) phi_h = 0, then mass-normalise.
         const double platePart = -(1.0 - lambda / (wh * wh));
-        const double massNorm = exact::sqrt(platePart * platePart / (wa * wa)
+        const double massNorm = math::Sqrt(platePart * platePart / (wa * wa)
                                           + 1.0 / (wh * wh));
         const double phiPlate = platePart / massNorm;
         const double phiHole = 1.0 / massNorm;
         // Force enters on the plate coordinate as V/A_p = depth; the output is
         // the sum of both volume velocities.
         const double residue = (phiPlate + phiHole) * phiPlate * depth;
-        const double frequency = exact::sqrt(lambda) / twoPi;
+        const double frequency = math::Sqrt(lambda) / twoPi;
         *frequencies[mode] = static_cast<float>(frequency);
-        *weights[mode] = static_cast<float>(exact::abs(residue) * frequency);
+        *weights[mode] = static_cast<float>(math::Abs(residue) * frequency);
         *bridgeWeights[mode] = static_cast<float>(phiPlate * phiPlate);
     }
     return pair;
@@ -707,9 +457,9 @@ BodyShapeMorph bodyShapeMorph(ConstSpan<detail::MeasuredBodyMode> bank,
     // between there and 260 Hz, read from the measured force paths.
     const auto weight = [] (const detail::MeasuredBodyMode& mode)
     {
-        return std::hypot(mode.leftReal, mode.leftImaginary)
-             + std::hypot(mode.rightReal, mode.rightImaginary)
-             + std::hypot(mode.upperReal, mode.upperImaginary);
+        return static_cast<float>(math::Hypot(mode.leftReal, mode.leftImaginary))
+             + static_cast<float>(math::Hypot(mode.rightReal, mode.rightImaginary))
+             + static_cast<float>(math::Hypot(mode.upperReal, mode.upperImaginary));
     };
     int a0Index = -1;
     for (int index = 0; index < static_cast<int>(bank.size()); ++index)
@@ -735,7 +485,7 @@ BodyShapeMorph bodyShapeMorph(ConstSpan<detail::MeasuredBodyMode> bank,
         for (const auto& mode : bank)
             if (mode.frequency > t1)
                 next = std::min(next, mode.frequency);
-        morph.t1UpperHz = exact::isfinite(next) ? exact::sqrt(t1 * next) : t1;
+        morph.t1UpperHz = math::IsFinite(next) ? math::Sqrt(t1 * next) : t1;
     }
     const bool sameBox = body.width == anchorBody.width
         && body.length == anchorBody.length && body.depth == anchorBody.depth
@@ -761,7 +511,7 @@ BodyShapeMorph bodyShapeMorph(ConstSpan<detail::MeasuredBodyMode> bank,
                                     - anchorHelmholtz * anchorHelmholtz;
     if (!(cavitySpringSquared > 0.0f))
         return morph;
-    const float cavitySpring = exact::sqrt(cavitySpringSquared);
+    const float cavitySpring = math::Sqrt(cavitySpringSquared);
     const float anchorDepth = anchorBody.volume() / anchorBody.topArea();
     const auto reference = coupledLowBodyPair(plate, cavitySpring,
                                               anchorHelmholtz, anchorDepth);
@@ -772,7 +522,7 @@ BodyShapeMorph bodyShapeMorph(ConstSpan<detail::MeasuredBodyMode> bank,
     const float areaRatio = body.topArea() / anchorBody.topArea();
     const float targetPlate = plate / areaRatio;
     const float targetSpring = cavitySpring
-        * exact::sqrt((body.topArea() / body.volume())
+        * math::Sqrt((body.topArea() / body.volume())
                     / (anchorBody.topArea() / anchorBody.volume()));
     const auto target = coupledLowBodyPair(targetPlate, targetSpring,
                                            helmholtzFrequency(body),
@@ -940,18 +690,18 @@ WoodFactors woodFactorsFor(BodyMaterial material) noexcept
         / reference.properties.densityKgPerCubicMetre;
     const float modulus = static_cast<float>(wood.effectiveBendingModulusPa
         / reference.effectiveBendingModulusPa);
-    const float thickness = std::cbrt(1.0f / modulus);
+    const float thickness = static_cast<float>(math::Cbrt(static_cast<double>(1.0f / modulus)));
     factors.mass = density * thickness;
     const float stiffness = modulus * thickness * thickness * thickness;
     factors.inverseMass = 1.0f / factors.mass;
-    factors.frequency = exact::sqrt(stiffness / factors.mass);
+    factors.frequency = math::Sqrt(stiffness / factors.mass);
     // Pressure is proportional to modal acceleration. Its pole residue
     // therefore scales as frequency / mass, its resonant peak as 1/mass.
     factors.radiation = factors.frequency * factors.inverseMass;
     // Dense plate driving-point mobility: 1 / sqrt(D * rho * h), the
     // graduated thickness carried in D and rho h; the plan geometry cancels
     // against the reference top.
-    factors.conductance = 1.0f / exact::sqrt(stiffness * factors.mass);
+    factors.conductance = 1.0f / math::Sqrt(stiffness * factors.mass);
     // Species-average elastic data contains no modal damping measurement:
     // preserve the measured body's Q, with no authored brightness EQ.
     return factors;
@@ -1017,21 +767,21 @@ constexpr bool guitarCaptureContour = ACULELE_GUITAR_CAPTURE_CONTOUR;
 constexpr std::array<float, 3> radiationTiltShelfHz { 1414.2f, 2828.4f, 5656.9f };
 constexpr std::array<float, 3> radiationTiltShelfDb { -2.88f, -1.36f, -1.16f };
 
-std::array<std::complex<float>, 2> studioLowModeObservation(
+std::array<math::Complex, 2> studioLowModeObservation(
     BodyShape shape, int sourceMode, float frequency, float q) noexcept
 {
     assert(sourceMode >= 0 && sourceMode < 4);
     assert(frequency >= 45.0f && frequency <= 400.0f && q >= 0.05f && q <= 150.0f);
     const int shapeIndex = static_cast<int>(shape);
-    const std::complex<double> s(-piDouble * frequency / q,
-                                 2.0 * piDouble * frequency);
+    const math::Complex s(-piDouble * frequency / q,
+                          2.0 * piDouble * frequency);
     const auto z = s / detail::studioPoleScale;
-    std::complex<double> green[2][2] {};
+    math::Complex green[2][2] {};
     for (int placement = 0; placement < 2; ++placement)
         for (int source = 0; source < 2; ++source)
         {
             const auto& coefficients = detail::studioGreen[shapeIndex][placement][source];
-            auto value = std::complex<double>(coefficients[detail::studioGreenOrder], 0.0);
+            auto value = math::Complex(coefficients[detail::studioGreenOrder], 0.0);
             for (int power = detail::studioGreenOrder - 1; power >= 0; --power)
                 value = value * z + coefficients[power];
             green[placement][source] = value;
@@ -1041,7 +791,7 @@ std::array<std::complex<float>, 2> studioLowModeObservation(
     const double plateWeight = volumeSum - 1.0;
     const auto neck = (plateWeight * green[0][0] + green[0][1]) / volumeSum;
     const auto offHole = (plateWeight * green[1][0] + green[1][1]) / volumeSum;
-    std::array<std::complex<float>, 2> result {};
+    std::array<math::Complex, 2> result {};
     for (int input = 0; input < 2; ++input)
     {
         const auto freeNeck = green[0][0] * detail::studioFreeSource[sourceMode][0][input]
@@ -1051,8 +801,7 @@ std::array<std::complex<float>, 2> studioLowModeObservation(
         const auto pressure = (0.3 * neck + 0.45 * offHole)
                 * detail::studioConstrainedSource[sourceMode][input]
             + 0.3 * freeNeck;
-        result[static_cast<std::size_t>(input)] = {
-            static_cast<float>(pressure.real()), static_cast<float>(pressure.imag()) };
+        result[static_cast<std::size_t>(input)] = pressure;
     }
     // Both virtual microphones are symmetric in x for the even plate/hole
     // basis; measured asymmetry remains in the other terms of the blend.
@@ -1088,8 +837,8 @@ BodyShapeMorph bodyConstructionMorph(ConstSpan<detail::MeasuredBodyMode> bank,
         return morph;
     const float areaRatio = body.topArea() / referenceBody.topArea();
     const float shapedPlate = plate / areaRatio;
-    const float shapedSpring = exact::sqrt(springSquared)
-        * exact::sqrt((body.topArea() / body.volume())
+    const float shapedSpring = math::Sqrt(springSquared)
+        * math::Sqrt((body.topArea() / body.volume())
                     / (referenceBody.topArea() / referenceBody.volume()));
     const float helmholtz = helmholtzFrequency(body);
     const float depth = body.volume() / body.topArea();
@@ -1098,7 +847,7 @@ BodyShapeMorph bodyConstructionMorph(ConstSpan<detail::MeasuredBodyMode> bank,
     // The cavity and soundhole do not change when only top material does.
     // k_p/m_p changes by stiffness/mass; mu*A_p^2/m_p by inverse mass.
     const auto target = coupledLowBodyPair(shapedPlate * wood.frequency,
-        shapedSpring / exact::sqrt(wood.mass), helmholtz, depth);
+        shapedSpring / math::Sqrt(wood.mass), helmholtz, depth);
     morph.a0Frequency *= target.a0Frequency / reference.a0Frequency;
     morph.t1Frequency *= target.t1Frequency / reference.t1Frequency;
     morph.a0Level *= target.a0Weight / reference.a0Weight;
@@ -1126,10 +875,10 @@ float loadedRadiationQ(ModalPole pole, const BodyShapeMorph& morph,
     return detail::playerLoadedBodyQ(pole.frequency, pole.q, playerLoading, participation);
 }
 
-std::complex<float> radiationDigitalPole(float frequency, float q, float rate) noexcept
+math::Complex radiationDigitalPole(float frequency, float q, float rate) noexcept
 {
-    const float radius = std::exp(-pi * frequency / (q * rate));
-    return std::polar(radius, twoPi * frequency * (1.0f / rate));
+    const double radius = math::Exp(-static_cast<double>(pi) * frequency / (q * rate));
+    return math::Polar(radius, static_cast<double>(twoPi) * frequency / static_cast<double>(rate));
 }
 
 struct MobilityPrototype { double omega, damping; };
@@ -1144,9 +893,9 @@ MobilityPrototype radiationMobilityPrototype(float frequency, float q,
                                               float rate) noexcept
 {
     frequency = std::clamp(frequency, 45.0f, 0.46f * rate);
-    const std::complex<double> pole = radiationDigitalPole(frequency, q, rate);
+    const math::Complex pole = radiationDigitalPole(frequency, q, rate);
     const auto analog = 2.0 * rate * (pole - 1.0) / (pole + 1.0);
-    return { std::abs(analog), -analog.real() };
+    return { math::Abs(analog), -analog.Real() };
 }
 
 // One radiation mode's engine pole: the anchor transform, the Shape morph's
@@ -1195,7 +944,7 @@ ModalPole radiationPole(const detail::MeasuredBodyMode& measured, int index,
     // underdamped second-order poles. Keep only a positive safety floor,
     // below every shipped mode even at the calibration's minimum scale.
     constexpr float low = 0.05f;
-    return { frequency, exact::isfinite(q) ? std::max(low, std::min(150.0f, q))
+    return { frequency, math::IsFinite(q) ? std::max(low, std::min(150.0f, q))
                                            : low };
 }
 
@@ -1214,13 +963,13 @@ float safetyLimit(float sample) noexcept
     // The former zero-centred knee altered every ordinary guitar transient.
     constexpr float threshold = 0.89125094f;
     constexpr float headroom = 1.0f - threshold;
-    const float magnitude = exact::abs(sample);
+    const float magnitude = math::Abs(sample);
     if (magnitude <= threshold)
         return sample;
     const float excess = magnitude - threshold;
     const float limited = threshold
         + excess / (1.0f + excess / headroom);
-    return exact::copysign(limited, sample);
+    return math::Copysign(limited, sample);
 }
 
 // The strings. A ukulele is strung with plain monofilaments, whose mechanics
@@ -1375,16 +1124,16 @@ float stringAirLossFactor(const StringConstruction& string, float frequency) noe
     constexpr float airDensity = 1.2f;
     constexpr float airViscosity = 1.5e-5f;
     const float correction = 1000.0f * string.diameter + 0.2f;
-    return correction * 8.0f * std::sqrt(2.0f) * airDensity
+    return correction * 8.0f * math::Sqrt(2.0f) * airDensity
         / (string.material.density * string.diameter)
-        * std::sqrt(airViscosity / (twoPi * std::max(frequency, 1.0f)));
+        * math::Sqrt(airViscosity / (twoPi * std::max(frequency, 1.0f)));
 }
 
 float stringImpedance(const EngineParameters& parameters, int stringIndex,
                       int openMidi) noexcept
 {
     const float frequency = 440.0f
-        * std::exp2((static_cast<float>(openMidi) - 69.0f) / 12.0f);
+        * math::Exp2((static_cast<float>(openMidi) - 69.0f) / 12.0f);
     const float waveSpeed = 2.0f * scaleLengthFor(parameters.shape) * frequency;
     return stringLinearMass(stringConstruction(parameters, stringIndex)) * waveSpeed;
 }
@@ -1396,7 +1145,7 @@ float stringAxialRigidity(const EngineParameters& parameters, int stringIndex,
 {
     const auto string = stringConstruction(parameters, stringIndex);
     const float frequency = 440.0f
-        * std::exp2((static_cast<float>(openMidi) - 69.0f) / 12.0f);
+        * math::Exp2((static_cast<float>(openMidi) - 69.0f) / 12.0f);
     return stringStorageModulus(string, stringTension(parameters, stringIndex, frequency))
         * stringSection(string);
 }
@@ -1453,7 +1202,7 @@ UkuleleStringLoss ukuleleStringLoss(const EngineParameters& parameters,
     const float fundamentalLoss = air + bending * inharmonicity / (1.0f + inharmonicity);
     const float age = parameters.stringAge;
     return { inharmonicity, bending, 0.284f * air,
-             std::log(1000.0f) / (pi * std::max(frequency, 1.0f) * fundamentalLoss)
+             math::Log(1000.0f) / (pi * std::max(frequency, 1.0f) * fundamentalLoss)
                  * (1.0f - 0.12f * age),
              std::clamp((0.035f + 0.42f * age) * 0.52f, 0.0f, 0.95f) };
 }
@@ -1516,20 +1265,6 @@ std::size_t levelCell(const EngineParameters& parameters) noexcept
         + static_cast<std::size_t>(parameters.picking);
 }
 static_assert(detail::stereoMicLevel.size() == 3 * woodSpecs.size() * 4);
-
-// A float follower otherwise stops one rounding cell short of its target;
-// the cell depends on its approach direction. Every settled control and
-// construction reference must recover the same exact final value.
-ACULELE_FORCED_INLINE_BEGIN
-ACULELE_ALWAYS_INLINE ACULELE_FORCED_INLINE inline float settlingGlide(float value, float target, float smoothing) noexcept
-{
-    if (value == target)
-        return target;
-    const float next = value + smoothing * (target - value);
-    return next == value || exact::abs(target - next) < 1.0e-4f
-        ? target : next;
-}
-ACULELE_FORCED_INLINE_END
 
 // Retain the established output scale as the piezo's independent reference.
 // Microphone level matching must never change its circuit drive or output.
@@ -1973,8 +1708,8 @@ PlateConductanceMode plateConductanceMode(
 {
     const float low = std::clamp(calibration.bridgeConductanceCornerHz,
                                  100.0f, 8000.0f);
-    return { exact::sqrt(low * plateConductanceUpperHz),
-             exact::sqrt(low / plateConductanceUpperHz),
+    return { math::Sqrt(low * plateConductanceUpperHz),
+             math::Sqrt(low / plateConductanceUpperHz),
              calibration.bridgeConductanceFloor * twoPi
                  * plateConductanceUpperHz * materialConductance };
 }
@@ -2004,18 +1739,20 @@ struct DispersionCalibration
     double worst { 0.0 };
 };
 
+// Reference-rate bilinear remap for one-pole shelves.
 double referenceLossOmega(double omega, double sampleRate) noexcept
 {
     if (sampleRate == 48000.0)
         return omega;
-    return 2.0 * std::atan((sampleRate / 48000.0) * std::tan(0.5 * omega));
+    return 2.0 * math::Atan((sampleRate / 48000.0) * math::Tan(0.5 * omega));
 }
 
 double mixedOnePolePhase(double coefficient, double mix,
                          double omega) noexcept
 {
-    const double cosine = std::cos(omega);
-    const double sine = std::sin(omega);
+    double sine = 0.0;
+    double cosine = 1.0;
+    math::SinCos(omega, sine, cosine);
     const double denominatorReal = 1.0 - coefficient * cosine;
     const double denominatorImaginary = coefficient * sine;
     const double denominatorNorm = denominatorReal * denominatorReal
@@ -2024,14 +1761,15 @@ double mixedOnePolePhase(double coefficient, double mix,
                          / denominatorNorm;
     const double lowImaginary = -(1.0 - coefficient) * denominatorImaginary
                               / denominatorNorm;
-    return -std::atan2(mix * lowImaginary,
-                       (1.0 - mix) + mix * lowReal);
+    return -math::Atan2(mix * lowImaginary,
+                        (1.0 - mix) + mix * lowReal);
 }
 
-// A string's own bending loss. Only the bending part of a string's restoring
-// force is elastic in a lossy way worth modelling here: give the bending
-// stiffness a loss factor, EI(1 + i eta), and mode n, whose potential energy
-// is the fraction EI k_n^2 / (T + EI k_n^2) bending, loses
+// A string's own bending loss (filters::DesignBendingLoss). Only the bending
+// part of a string's restoring force is elastic in a lossy way worth
+// modelling here: give the bending stiffness a loss factor, EI(1 + i eta),
+// and mode n, whose potential energy is the fraction
+// EI k_n^2 / (T + EI k_n^2) bending, loses
 //     1/Q_n = eta * EI k_n^2 / (T + EI k_n^2) = eta * B n^2 / (1 + B n^2),
 // with B = pi^2 EI / (T L^2), the same inharmonicity coefficient the
 // dispersion is designed from. That is the viscoelastic term of Valette's
@@ -2041,12 +1779,11 @@ double mixedOnePolePhase(double coefficient, double mix,
 // Woodhouse's (J. Woodhouse, "On the synthesis of guitar plucks", Acta
 // Acustica united with Acustica 90 (2004) 928-944, Sec. 2). Of those models'
 // other terms, air damping is carried by the loop's fundamental T60 and
-// constantLossSection below. The bending decay rate sigma_n = omega_n / (2 Q_n)
-// grows as the cube of frequency until
-// B n^2 nears one, which is how a string's highest partials die in tens of
-// milliseconds while its first dozen ring for seconds. This ukulele's
-// monofilaments use their measured E''/E' at the tuned stress; none has a
-// wound string's inter-turn friction term.
+// DesignConstantLoss below. The bending decay rate sigma_n = omega_n / (2 Q_n)
+// grows as the cube of frequency until B n^2 nears one, which is how a
+// string's highest partials die in tens of milliseconds while its first dozen
+// ring for seconds. This ukulele's monofilaments use their measured E''/E' at
+// the tuned stress; none has a wound string's inter-turn friction term.
 //
 // Per round trip of the loop, one fundamental period, partial n therefore
 // loses L_n = sigma_n / f0 = pi (f_n / f0) eta B n^2 / (1 + B n^2) nepers.
@@ -2054,160 +1791,46 @@ double mixedOnePolePhase(double coefficient, double mix,
 //     H(z) = (1 + a1 + a2) / (1 + a1 z^-1 + a2 z^-2),
 // so |H|^-2 = 1 + 4 p s + 16 q s^2 in s = sin^2(omega / 2): p carries an
 // omega^2 loss and q an omega^4 one, and the pair can follow the law's cube
-// between two collocation partials, which a one-pole's single omega^2 cannot
-// (it misplaces the law by a factor of two an octave either side of where it
-// is fitted).
-// The two partials are where the law's added decay reaches 20 and 160 dB/s,
-// an octave apart for the cube: below the first the added loss is inaudible
-// against the loop's own, and above the second a partial is gone in under
-// 0.4 s whatever the exact rate. The section is designed at the host rate,
-// so it meets the law at the same partials at every rate.
-struct BendingLossSection
+// between two collocation partials (where the law reaches 20 and 160 dB/s, an
+// octave apart for the cube, kept below 0.3 of the host rate where the
+// two-pole curve flattens), which a one-pole's single omega^2 cannot. Spectral
+// factorisation converts 1 + p u + q u^2 (u = 4 s = 2 - z - 1/z) into the
+// minimum-phase denominator A(z) inside the unit circle; laws shallower than
+// omega^2 or steeper than omega^4 fall back to a one-term match on the upper
+// partial.
+//
+// Phase lag of the bending-loss section: arg A(e^{j omega}). Both poles lie
+// inside the circle, so the lag stays within (-pi, pi) and needs no unwrap.
+double bendingLossLag(double a1, double a2, double omega) noexcept
 {
-    double gain { 1.0 };
-    double a1 { 0.0 };
-    double a2 { 0.0 };
-};
-
-double stretchedPartial(double partial, double inharmonicity) noexcept
-{
-    return partial * std::sqrt((1.0 + inharmonicity * partial * partial)
-                               / (1.0 + inharmonicity));
+    double s1 = 0.0, c1 = 1.0;
+    double s2 = 0.0, c2 = 1.0;
+    math::SinCos(omega, s1, c1);
+    math::SinCos(2.0 * omega, s2, c2);
+    return math::Atan2(-a1 * s1 - a2 * s2,
+                       1.0 + a1 * c1 + a2 * c2);
 }
 
-double bendingLossRate(double partial, double inharmonicity, double factor,
-                       double fundamental) noexcept
+double bendingLossMagnitude(double gain, double a1, double a2,
+                            double omega) noexcept
 {
-    const double bending = inharmonicity * partial * partial;
-    return piDouble * fundamental * stretchedPartial(partial, inharmonicity)
-         * factor * bending / (1.0 + bending);
-}
-
-BendingLossSection bendingLossSection(double factor, double inharmonicity,
-                                      double fundamental,
-                                      double sampleRate) noexcept
-{
-    BendingLossSection section;
-    if (!(factor > 0.0) || !(inharmonicity > 0.0) || !(fundamental > 0.0)
-        || !(sampleRate > 0.0))
-        return section;
-    // Collocation stays below 0.3 of the host rate: nearer Nyquist a
-    // two-pole section's loss flattens while the law's keeps rising, and a
-    // collocation pair up there (a plain string whose law reaches 160 dB/s
-    // only above 20 kHz) bends the curve between them by 30-50%. Above the
-    // limit the section's loss still rises, more slowly than the law's.
-    constexpr double collocationLimit = 0.3;
-    double below = 1.0;
-    double above = collocationLimit * sampleRate / fundamental;
-    if (!(above > 1.0))
-        return section;
-    for (int iteration = 0; iteration < 48; ++iteration)
-    {
-        const double middle = 0.5 * (below + above);
-        if (stretchedPartial(middle, inharmonicity) * fundamental
-            < collocationLimit * sampleRate)
-            below = middle;
-        else
-            above = middle;
-    }
-    const double highest = below;
-    // The law is monotonic in n; bisect for the partial reaching a rate.
-    const auto partialAt = [&] (double rate)
-    {
-        double lower = 1.0;
-        double upper = highest;
-        if (bendingLossRate(upper, inharmonicity, factor, fundamental) <= rate)
-            return upper;
-        for (int iteration = 0; iteration < 48; ++iteration)
-        {
-            const double middle = 0.5 * (lower + upper);
-            if (bendingLossRate(middle, inharmonicity, factor, fundamental)
-                < rate)
-                lower = middle;
-            else
-                upper = middle;
-        }
-        return 0.5 * (lower + upper);
-    };
-    constexpr double decibelsPerNeper = 8.685889638065035;
-    const double upperPartial = partialAt(160.0 / decibelsPerNeper);
-    const double lowerPartial = std::min(partialAt(20.0 / decibelsPerNeper),
-                                         0.5 * upperPartial);
-    if (!(lowerPartial >= 1.0) || !(upperPartial > lowerPartial))
-        return section;
-    double target[2] {};
-    double s[2] {};
-    const double partials[2] { lowerPartial, upperPartial };
-    for (int index = 0; index < 2; ++index)
-    {
-        const double loss = bendingLossRate(partials[index], inharmonicity,
-                                            factor, fundamental) / fundamental;
-        target[index] = std::expm1(2.0 * loss);
-        const double halfOmega = piDouble * fundamental
-            * stretchedPartial(partials[index], inharmonicity) / sampleRate;
-        s[index] = std::sin(halfOmega) * std::sin(halfOmega);
-    }
-    const double determinant = 64.0 * s[0] * s[1] * (s[1] - s[0]);
-    if (!(std::abs(determinant) > 1.0e-300))
-        return section;
-    double p = 16.0 * (target[0] * s[1] * s[1] - target[1] * s[0] * s[0])
-             / determinant;
-    double q = 4.0 * (s[0] * target[1] - s[1] * target[0]) / determinant;
-    // Only a law shallower than omega^2 (B n^2 near one) or steeper than
-    // omega^4 leaves the pair; keep the upper partial exact with one term.
-    if (q < 0.0)
-    {
-        q = 0.0;
-        p = target[1] / (4.0 * s[1]);
-    }
-    else if (p < 0.0)
-    {
-        p = 0.0;
-        q = target[1] / (16.0 * s[1] * s[1]);
-    }
-    if (!(p > 0.0 || q > 0.0) || !std::isfinite(p) || !std::isfinite(q))
-        return section;
-    // Spectral factorisation. On the unit circle 4s = u = 2 - z - 1/z, so
-    // |A|^2 / A(1)^2 = 1 + p u + q u^2; each root u_r of that quadratic is a
-    // reciprocal pair z + 1/z = 2 - u_r, of which the minimum-phase A keeps
-    // the member inside the circle.
-    const auto inside = [] (std::complex<double> u)
-    {
-        const std::complex<double> sum = 2.0 - u;
-        const std::complex<double> root = std::sqrt(sum * sum - 4.0);
-        const std::complex<double> first = 0.5 * (sum + root);
-        const std::complex<double> second = 0.5 * (sum - root);
-        return std::abs(first) < std::abs(second) ? first : second;
-    };
-    if (q > 0.0)
-    {
-        const std::complex<double> discriminant
-            = std::sqrt(std::complex<double>(p * p - 4.0 * q, 0.0));
-        const std::complex<double> first = inside((-p + discriminant) / (2.0 * q));
-        const std::complex<double> second = inside((-p - discriminant) / (2.0 * q));
-        section.a1 = -(first + second).real();
-        section.a2 = (first * second).real();
-    }
-    else
-    {
-        section.a1 = -inside(std::complex<double>(-1.0 / p, 0.0)).real();
-        section.a2 = 0.0;
-    }
-    section.gain = 1.0 + section.a1 + section.a2;
-    if (!std::isfinite(section.gain) || !(section.gain > 0.0)
-        || !(std::abs(section.a2) < 1.0)
-        || !(std::abs(section.a1) < 1.0 + section.a2))
-        return {};
-    return section;
+    double s1 = 0.0, c1 = 1.0;
+    double s2 = 0.0, c2 = 1.0;
+    math::SinCos(omega, s1, c1);
+    math::SinCos(2.0 * omega, s2, c2);
+    const double real = 1.0 + a1 * c1 + a2 * c2;
+    const double imaginary = a1 * s1 + a2 * s2;
+    return gain / math::Abs(math::Complex(real, imaginary));
 }
 
 // The monofilament's air-loss rise, represented by the shipped linear-
-// frequency approximation delta=0.284*eta_air(f0) (ukuleleStringLoss).
-// This two-relaxation topology originated as a metal-string constant-angle
-// loss section; Aculele has no dislocation or inter-turn friction term.
-// A direct square-root-law fit was evaluated during the 2026-11-09 review,
-// but exposed a construction-retune transient above the existing acceptance
-// gate. Keep this accepted approximation until that transition is resolved
+// frequency approximation delta=0.284*eta_air(f0) (ukuleleStringLoss) and
+// designed via filters::DesignConstantLoss. This two-relaxation topology
+// originated as a metal-string constant-angle loss section; Aculele has no
+// dislocation or inter-turn friction term. A direct square-root-law fit was
+// evaluated during the 2026-11-09 review, but exposed a construction-retune
+// transient above the existing acceptance gate. Keep this accepted
+// approximation until that transition is resolved
 // (Docs/research/square-root-air-loss-2026-11-09.md).
 //
 // A constant loss angle is a loss per round trip L_n = sigma_n / f0 that
@@ -2217,249 +1840,22 @@ BendingLossSection bendingLossSection(double factor, double inharmonicity,
 // relaxation times stands in for a constant loss angle over a band in
 // viscoelastic and seismic attenuation models:
 //     |H|^-2 = 1 + G(u),  G = (a u + b u^2) / ((1 + u/u1)(1 + u/u2)),
-// a section with two poles and two zeros. Whatever its corners u1, u2 > 0 it
-// is passive (|H| <= 1) and minimum phase at every frequency when a >= 0 and
-// a + 4b >= 0, so it is designed in that form and needs no fallback. The
-// corners are tried from a small set over the band, a and b fitted for
-// each by weighted least squares in relative error on partials from where
-// the law adds 3 dB/s (the 2nd at the lowest) to where it adds 300 dB/s, with
-// a lightly weighted tail on to 20 kHz or 0.45 of the host rate, and the pair
-// that meets the law best at its worst partial is kept. Over two decades of
-// loss two relaxations stay within about 20% of the law, closer over less
-// (Docs/research/string-hf-loss-2026-10-10.md); below the band, where the law adds
-// under 3 dB/s, the section adds less and the difference stays under 1 dB/s.
-// Its pole-zero pairs sit in the low kilohertz and below, where a direct
-// form's unit gain at DC rests on float rounding of nearly equal
-// coefficients, so the loop runs it as
-//     y = x - (1 - z^-1)(g0 + g1 z^-1) / A(z) x,  g0 = 1 - g,  g1 = n2 - a2,
-// the same section with exactly unit gain at DC in any precision.
-struct ConstantLossSection
-{
-    double gain { 1.0 };
-    double a1 { 0.0 };
-    double a2 { 0.0 };
-    // Numerator taps after the gain, g b1 and g b2.
-    double n1 { 0.0 };
-    double n2 { 0.0 };
-};
-
-// Of the reciprocal pair z + 1/z = 2 - u, the member inside the unit circle.
-std::complex<double> insideRoot(std::complex<double> u) noexcept
-{
-    const std::complex<double> sum = 2.0 - u;
-    const std::complex<double> root = std::sqrt(sum * sum - 4.0);
-    const std::complex<double> first = 0.5 * (sum + root);
-    const std::complex<double> second = 0.5 * (sum - root);
-    return std::abs(first) < std::abs(second) ? first : second;
-}
-
-ConstantLossSection constantLossSection(double delta, double inharmonicity,
-                                        double fundamental,
-                                        double sampleRate) noexcept
-{
-    ConstantLossSection section;
-    if (!(delta > 0.0) || !(inharmonicity >= 0.0) || !(fundamental > 0.0)
-        || !(sampleRate > 0.0))
-        return section;
-    constexpr double decibelsPerNeper = 8.685889638065035;
-    // The highest partial fitted, 20 kHz or 0.45 of the host rate.
-    const double topHz = std::min(0.45 * sampleRate, 20000.0);
-    double below = 1.0;
-    double above = topHz / fundamental + 1.0;
-    if (!(stretchedPartial(2.0, inharmonicity) * fundamental < topHz))
-        return section;
-    for (int iteration = 0; iteration < 48; ++iteration)
-    {
-        const double middle = 0.5 * (below + above);
-        if (stretchedPartial(middle, inharmonicity) * fundamental < topHz)
-            below = middle;
-        else
-            above = middle;
-    }
-    const double top = below;
-    // The law's added decay at partial n, nepers per second.
-    const auto rateAt = [&] (double partial)
-    {
-        return piDouble * fundamental * stretchedPartial(partial, inharmonicity)
-             * delta;
-    };
-    const auto partialAt = [&] (double rate)
-    {
-        double lower = 1.0;
-        double upper = top;
-        if (rateAt(upper) <= rate)
-            return upper;
-        if (rateAt(lower) >= rate)
-            return lower;
-        for (int iteration = 0; iteration < 48; ++iteration)
-        {
-            const double middle = 0.5 * (lower + upper);
-            if (rateAt(middle) < rate)
-                lower = middle;
-            else
-                upper = middle;
-        }
-        return 0.5 * (lower + upper);
-    };
-    double lowest = std::max(2.0, partialAt(3.0 / decibelsPerNeper));
-    if (!(lowest < 0.8 * top))
-        lowest = std::max(2.0, std::min(lowest, 0.25 * top));
-    double highest = std::min(top, partialAt(300.0 / decibelsPerNeper));
-    highest = std::max(highest, std::min(top, 1.5 * lowest));
-    if (!(highest > lowest))
-        return section;
-    // The fitted partials: twelve across the band, four more on the tail.
-    constexpr int bandCount = 12;
-    constexpr int tailCount = 4;
-    const bool tail = top > 1.05 * highest;
-    const int count = bandCount + (tail ? tailCount : 0);
-    double u[bandCount + tailCount] {};
-    double target[bandCount + tailCount] {};
-    double weight[bandCount + tailCount] {};
-    double loss[bandCount + tailCount] {};
-    for (int index = 0; index < count; ++index)
-    {
-        const bool inBand = index < bandCount;
-        const double partial = inBand
-            ? lowest * std::pow(highest / lowest,
-                                static_cast<double>(index) / (bandCount - 1))
-            : highest * std::pow(top / highest,
-                                 static_cast<double>(index - bandCount + 1) / tailCount);
-        const double half = piDouble * fundamental
-            * stretchedPartial(partial, inharmonicity) / sampleRate;
-        u[index] = 4.0 * std::sin(half) * std::sin(half);
-        loss[index] = rateAt(partial) / fundamental;
-        target[index] = std::expm1(2.0 * loss[index]);
-        weight[index] = (inBand ? 1.0 : 0.1) / target[index];
-    }
-    const double first = u[0];
-    const double last = u[bandCount - 1];
-    if (!(first > 0.0) || !(last > first))
-        return section;
-    // Corners as fractions of the band's extent in log u. Spread wider, the
-    // set missed the law by up to 25% on bands of two decades, the wound
-    // strings' at higher friction or String Age; this one keeps every Age
-    // within 20% at the shipped friction (Docs/research/string-hf-loss-2026-10-10.md).
-    constexpr double lowerCorners[] { -0.25, 0.10, 0.15, 0.20 };
-    constexpr double upperCorners[] { 0.90, 0.95, 1.00, 1.05, 1.50 };
-    double bestError = std::numeric_limits<double>::infinity();
-    double bestU1 = 0.0, bestU2 = 0.0, bestA = 0.0, bestB = 0.0;
-    for (const double lowerCorner : lowerCorners)
-        for (const double upperCorner : upperCorners)
-        {
-            const double u1 = first * std::pow(last / first, lowerCorner);
-            const double u2 = first * std::pow(last / first, upperCorner);
-            double s11 = 0.0, s12 = 0.0, s22 = 0.0, r1 = 0.0, r2 = 0.0;
-            for (int index = 0; index < count; ++index)
-            {
-                const double denominator = (1.0 + u[index] / u1)
-                                         * (1.0 + u[index] / u2);
-                const double phi1 = weight[index] * u[index] / denominator;
-                const double phi2 = phi1 * u[index];
-                const double y = weight[index] * target[index];
-                s11 += phi1 * phi1;
-                s12 += phi1 * phi2;
-                s22 += phi2 * phi2;
-                r1 += phi1 * y;
-                r2 += phi2 * y;
-            }
-            const double determinant = s11 * s22 - s12 * s12;
-            double a = 0.0, b = 0.0;
-            if (determinant > 1.0e-12 * s11 * s22)
-            {
-                a = (r1 * s22 - r2 * s12) / determinant;
-                b = (r2 * s11 - r1 * s12) / determinant;
-            }
-            // Outside the passive set the one-term fit is taken instead,
-            // which is always inside it.
-            if (!(a >= 0.0) || !(a + 4.0 * b >= 0.0))
-            {
-                a = s11 > 0.0 ? r1 / s11 : 0.0;
-                b = 0.0;
-            }
-            if (!(a > 0.0) || !std::isfinite(a) || !std::isfinite(b))
-                continue;
-            double error = 0.0;
-            for (int index = 0; index < bandCount; ++index)
-            {
-                const double denominator = (1.0 + u[index] / u1)
-                                         * (1.0 + u[index] / u2);
-                const double fitted = 0.5 * std::log1p(
-                    (a * u[index] + b * u[index] * u[index]) / denominator);
-                error = std::max(error, std::abs(fitted / loss[index] - 1.0));
-            }
-            if (error < bestError)
-            {
-                bestError = error;
-                bestU1 = u1;
-                bestU2 = u2;
-                bestA = a;
-                bestB = b;
-            }
-        }
-    if (!(bestError < std::numeric_limits<double>::infinity()))
-        return section;
-    // The zeros are the corners' own: (1 + u/u_k) vanishes at u = -u_k.
-    const double zero1 = insideRoot(std::complex<double>(-bestU1, 0.0)).real();
-    const double zero2 = insideRoot(std::complex<double>(-bestU2, 0.0)).real();
-    const double b1 = -(zero1 + zero2);
-    const double b2 = zero1 * zero2;
-    // The poles: 1 + p u + q u^2 = (1 + u/u1)(1 + u/u2) + a u + b u^2.
-    const double p = 1.0 / bestU1 + 1.0 / bestU2 + bestA;
-    const double q = 1.0 / (bestU1 * bestU2) + bestB;
-    double a1 = 0.0, a2 = 0.0;
-    if (q != 0.0)
-    {
-        const std::complex<double> discriminant
-            = std::sqrt(std::complex<double>(p * p - 4.0 * q, 0.0));
-        const std::complex<double> pole1 = insideRoot((-p + discriminant) / (2.0 * q));
-        const std::complex<double> pole2 = insideRoot((-p - discriminant) / (2.0 * q));
-        a1 = -(pole1 + pole2).real();
-        a2 = (pole1 * pole2).real();
-    }
-    else
-    {
-        a1 = -insideRoot(std::complex<double>(-1.0 / p, 0.0)).real();
-    }
-    const double denominatorSum = 1.0 + a1 + a2;
-    const double numeratorSum = 1.0 + b1 + b2;
-    const double gain = denominatorSum / numeratorSum;
-    if (!std::isfinite(a1) || !std::isfinite(a2) || !std::isfinite(gain)
-        || !(gain > 0.0) || !(std::abs(a2) < 1.0) || !(std::abs(a1) < 1.0 + a2)
-        || !(std::abs(b2) < 1.0) || !(std::abs(b1) < 1.0 + b2))
-        return section;
-    section.gain = gain;
-    section.a1 = a1;
-    section.a2 = a2;
-    section.n1 = gain * b1;
-    section.n2 = gain * b2;
-    return section;
-}
-
-// Phase lag of the bending-loss section: arg A(e^{j omega}). Both poles lie
-// inside the circle, so the lag stays within (-pi, pi) and needs no unwrap.
-double bendingLossLag(double a1, double a2, double omega) noexcept
-{
-    return std::atan2(-a1 * std::sin(omega) - a2 * std::sin(2.0 * omega),
-                      1.0 + a1 * std::cos(omega) + a2 * std::cos(2.0 * omega));
-}
-
-double bendingLossMagnitude(double gain, double a1, double a2,
-                            double omega) noexcept
-{
-    const double real = 1.0 + a1 * std::cos(omega) + a2 * std::cos(2.0 * omega);
-    const double imaginary = a1 * std::sin(omega) + a2 * std::sin(2.0 * omega);
-    return gain / exact::magnitude(std::complex<double>(real, imaginary));
-}
-
+// a section with two poles and two zeros, passive and minimum phase whenever
+// a >= 0 and a + 4b >= 0 (otherwise falling back to the passive one-term
+// fit). Candidate corner pairs (u1, u2) span the 3-300 dB/s band (tail to
+// min(20 kHz, 0.45 fs)) by weighted least squares in relative error, keeping
+// every String Age within ~20% of the law (Docs/research/string-hf-loss-2026-10-10.md).
+//
 // The loop's realisation of the constant-loss section (StringLoop::advance),
 //     H = 1 - (1 - z^-1)(g0 + g1 z^-1) / A(z),  g0 = 1 - g,  g1 = n2 - a2,
-// at z = e^{j omega}, from the float coefficients the loop holds.
-std::complex<double> constantLossResponse(double gain, double a1, double a2,
-                                          double n2, double omega) noexcept
+// preserves unit gain at DC in any precision without relying on float
+// cancellation of nearly equal direct-form taps.
+// evaluated at z = e^{j omega} from the float coefficients the loop holds.
+math::Complex constantLossResponse(double gain, double a1, double a2,
+                                   double n2, double omega) noexcept
 {
-    const std::complex<double> z1 = std::polar(1.0, -omega);
-    const std::complex<double> denominator = 1.0 + a1 * z1 + a2 * z1 * z1;
+    const math::Complex z1 = math::Polar(1.0, -omega);
+    const math::Complex denominator = 1.0 + a1 * z1 + a2 * z1 * z1;
     const double g0 = static_cast<double>(1.0f - static_cast<float>(gain));
     const double g1 = static_cast<double>(static_cast<float>(n2)
                                           - static_cast<float>(a2));
@@ -2475,101 +1871,14 @@ double constantLossLag(double a1, double a2, double n1, double n2,
 {
     if (a1 == 0.0 && a2 == 0.0 && n1 == 0.0 && n2 == 0.0)
         return 0.0;
-    return -std::arg(constantLossResponse(1.0 + a1 + a2 - n1 - n2, a1, a2, n2,
-                                          omega));
+    return -math::Arg(constantLossResponse(1.0 + a1 + a2 - n1 - n2, a1, a2, n2,
+                                           omega));
 }
 
 double constantLossMagnitude(double gain, double a1, double a2, double n2,
                              double omega) noexcept
 {
-    return exact::magnitude(constantLossResponse(gain, a1, a2, n2, omega));
-}
-
-// The loop's fractional delay is a second-order Thiran allpass read from the
-// line at an integer tap: an allpass has magnitude exactly one at every
-// frequency, and Thiran's coefficients make its phase delay maximally flat at
-// D samples around DC (Laakso, Valimaki, Karjalainen and Laine, "Splitting
-// the Unit Delay: Tools for Fractional Delay Filter Design", IEEE Signal
-// Processing Magazine 13(1), 1996, 30-60, Eq. 86 on p. 49, "Maximally Flat
-// Group Delay Design of Allpass Filters"). The four-point
-// Catmull-Rom read it replaces lost 0.23 and 0.53 dB per pass at 8 and 10 kHz
-// at a half-sample fraction and nothing at an integer one, so a string's
-// upper partials decayed at a rate set by the accidental fraction of its loop
-// length and by the host rate.
-//
-// D is kept in [1.1, 2.1). Both edges of that band sit next to a delay at
-// which the section is exact - at D = 2 it is two unit delays, at D = 1 one -
-// so the loop phase steps by only 0.037 rad at half the Nyquist rate when a
-// slewing delay crosses a band edge and the tap moves, and by a higher power
-// of frequency below it; its largest phase-delay error inside the band is
-// 0.045 rad there, at D = 1.59. A first-order section on its own best band,
-// [0.5, 1.5), is worse at both: its phase-delay error runs from 0.142 rad at
-// the bottom edge to 0.391 at the top, and its band-edge step is 0.533 rad.
-// Going nearer D = 1 shrinks both further, but the pole radius is
-// already 0.87 at 1.1 and at D = 1 exactly a pole sits on the unit circle
-// with only a zero to cancel it. The band is one sample wide, so the tap is a
-// function of the delay alone: the loop and the design that tunes it split
-// the same delay the same way, which a hysteretic band would not, and a
-// crossing moves D a whole sample to the far edge, so a slewing delay cannot
-// chatter across it.
-int delayAnchor(double samples) noexcept
-{
-    // floor(samples - 1.1) by truncation, which rounds toward zero, so only
-    // a negative fraction steps down. The library's floor is a call on
-    // every x86-64 build without SSE4.1, Reason's among them, and readDelay
-    // asks here each time a string's delay moves.
-    const double shifted = samples - 1.1;
-    const int whole = static_cast<int>(shifted);
-    return static_cast<double>(whole) > shifted ? whole - 1 : whole;
-}
-
-void thiranCoefficients(double samples, double& a1, double& a2) noexcept
-{
-    a1 = -2.0 * (samples - 2.0) / (samples + 1.0);
-    a2 = (samples - 2.0) * (samples - 1.0)
-       / ((samples + 1.0) * (samples + 2.0));
-}
-
-// A section's pole pair is stored relative to the loop's fundamental, so a
-// bend or a vibrato carries the whole design with the partials it was fitted
-// to. A decay ratio of zero reads as a1 = a2 = 0, a two-sample delay; that is
-// how the first section runs where there is nothing to disperse, and it marks
-// a second section the design leaves unused, which the loop bypasses and
-// every phase sum below leaves out (DispersionSections::used).
-void secondOrderAllpassCoefficients(double omega, double decayRatio,
-                                    double poleRatio,
-                                    double& a1, double& a2) noexcept
-{
-    if (!(decayRatio > 0.0))
-    {
-        a1 = 0.0;
-        a2 = 0.0;
-        return;
-    }
-    const double radius = std::exp(-omega * decayRatio);
-    const double angle = omega * poleRatio;
-    a1 = -2.0 * radius * std::cos(angle);
-    a2 = radius * radius;
-}
-
-double secondOrderAllpassPhase(double a1, double a2,
-                               double omega) noexcept
-{
-    const double cosine = std::cos(omega);
-    const double sine = std::sin(omega);
-    const double cosine2 = std::cos(2.0 * omega);
-    const double sine2 = std::sin(2.0 * omega);
-    const double numeratorPhase = std::atan2(
-        -a1 * sine - sine2, a2 + a1 * cosine + cosine2);
-    const double denominatorPhase = std::atan2(
-        -a1 * sine - a2 * sine2, 1.0 + a1 * cosine + a2 * cosine2);
-    double lag = denominatorPhase - numeratorPhase;
-    constexpr double twoPiDouble = 2.0 * 3.14159265358979323846;
-    while (lag < 0.0)
-        lag += twoPiDouble;
-    while (lag >= twoPiDouble)
-        lag -= twoPiDouble;
-    return lag;
+    return math::Abs(constantLossResponse(gain, a1, a2, n2, omega));
 }
 
 // A fixed-frequency phase basis used only within one collocation solve.
@@ -2587,20 +1896,25 @@ double secondOrderAllpassPhase(double a1, double a2,
     const double sine = basis.sine;
     const double cosine2 = basis.cosine2;
     const double sine2 = basis.sine2;
-    const double numeratorPhase = std::atan2(
+    const double numeratorPhase = math::Atan2(
         -a1 * sine - sine2, a2 + a1 * cosine + cosine2);
-    const double denominatorPhase = std::atan2(
+    const double denominatorPhase = math::Atan2(
         -a1 * sine - a2 * sine2, 1.0 + a1 * cosine + a2 * cosine2);
     double lag = denominatorPhase - numeratorPhase;
-    constexpr double twoPiDouble = 2.0 * 3.14159265358979323846;
     while (lag < 0.0)
-        lag += twoPiDouble;
-    while (lag >= twoPiDouble)
-        lag -= twoPiDouble;
+        lag += math::kTwoPi;
+    while (lag >= math::kTwoPi)
+        lag -= math::kTwoPi;
     return lag;
 }
 
 // Up to three passive second-order allpass sections; see calibrateDispersion.
+// A section's pole pair is stored relative to the loop's fundamental, so a
+// bend or a vibrato carries the whole design with the partials it was fitted
+// to. A decay ratio of zero reads as a1 = a2 = 0, a two-sample delay; that is
+// how the first section runs where there is nothing to disperse, and it marks
+// a second section the design leaves unused, which the loop bypasses and
+// every phase sum below leaves out (DispersionSections::used).
 constexpr int dispersionSectionCount = 3;
 
 struct DispersionSections
@@ -2619,13 +1933,27 @@ double dispersionPhase(const DispersionSections& sections,
     double lag = 0.0;
     for (std::size_t section = 0; section < dispersionSectionCount; ++section)
         if (sections.used[section])
-            lag += secondOrderAllpassPhase(sections.a1[section],
-                                           sections.a2[section], omega);
+            lag += filters::SecondOrderAllpassPhase(sections.a1[section],
+                                                    sections.a2[section], omega);
     return lag;
 }
 
+// The loop's fractional delay (filters::Thiran2DelayAnchor / Thiran2Coefficients)
+// is a second-order Thiran allpass read from the line at an integer tap: an
+// allpass has magnitude exactly one at every frequency, and Thiran's
+// coefficients make its phase delay maximally flat at D samples around DC
+// (Laakso, Valimaki, Karjalainen and Laine, "Splitting the Unit Delay: Tools
+// for Fractional Delay Filter Design", IEEE Signal Processing Magazine 13(1),
+// 1996, 30-60, Eq. 86 on p. 49). D is kept in [1.1, 2.1): both edges sit next
+// to exact integer delays (D = 1 and D = 2), so a slewing tap-cross steps loop
+// phase by only 0.037 rad at half Nyquist (max error 0.045 rad at D = 1.59, vs
+// 0.142-0.533 rad for first-order on [0.5, 1.5)), while keeping the pole radius
+// bounded (0.87 at D = 1.1) and avoiding slewing chatter via the fixed 1-sample
+// band. Thiran2DelayAnchor computes floor(samples - 1.1) by integer truncation
+// to stay inline without libm floor calls.
+//
 // Phase lag of tap plus allpass. The tap is passed in rather than derived
-// from the delay: folding delayAnchor() into this leaves the residual the
+// from the delay: folding Thiran2DelayAnchor() into this leaves the residual the
 // tuning solves discontinuous where D crosses its band edge, and the
 // collocation stalls on it. Every solve below instead pins one tap, which
 // makes its residual smooth in the delay and lets the delay travel as far as
@@ -2636,7 +1964,7 @@ double thiranDelayPhase(double samples, int anchor, double omega,
 {
     double a1 = 0.0;
     double a2 = 0.0;
-    thiranCoefficients(samples - static_cast<double>(anchor), a1, a2);
+    filters::Thiran2Coefficients(samples - static_cast<double>(anchor), a1, a2);
     return static_cast<double>(anchor) * omega
          + secondOrderAllpassPhase(a1, a2, basis);
 }
@@ -2665,28 +1993,29 @@ double tunedLoopDelay(double fundamental, double sampleRate,
                               3.0,
                               static_cast<double>(delayCapacityForRate(sampleRate) - 3));
     // Every read below is at this one frequency: its trig once.
-    const AllpassPhaseBasis basis { std::cos(omega), std::sin(omega),
-                                    std::cos(2.0 * omega), std::sin(2.0 * omega) };
+    AllpassPhaseBasis basis {};
+    math::SinCos(omega, basis.sine, basis.cosine);
+    math::SinCos(2.0 * omega, basis.sine2, basis.cosine2);
     for (int round = 0; round < 3; ++round)
     {
-        const int anchor = delayAnchor(delay);
+        const int anchor = filters::Thiran2DelayAnchor(delay);
         for (int iteration = 0; iteration < 6; ++iteration)
         {
             const double residual = thiranDelayPhase(delay, anchor, omega, basis)
                                   + fixedPhase - twoPiDouble;
-            if (exact::abs(residual) < 1.0e-11)
+            if (math::Abs(residual) < 1.0e-11)
                 break;
             constexpr double step = 0.01;
             const double slope
                 = (thiranDelayPhase(delay + step, anchor, omega, basis)
                  - thiranDelayPhase(delay - step, anchor, omega, basis))
                 / (2.0 * step);
-            if (exact::abs(slope) < 1.0e-12)
+            if (math::Abs(slope) < 1.0e-12)
                 break;
             delay = std::clamp(delay - residual / slope, 3.0,
                 static_cast<double>(delayCapacityForRate(sampleRate) - 3));
         }
-        if (delayAnchor(delay) == anchor)
+        if (filters::Thiran2DelayAnchor(delay) == anchor)
             break;
     }
     return delay;
@@ -2707,10 +2036,10 @@ bool solveThreeByThree(double matrix[3][3], const double rhs[3],
     {
         int pivot = column;
         for (int row = column + 1; row < 3; ++row)
-            if (exact::abs(augmented[row][column])
-                > exact::abs(augmented[pivot][column]))
+            if (math::Abs(augmented[row][column])
+                > math::Abs(augmented[pivot][column]))
                 pivot = row;
-        if (exact::abs(augmented[pivot][column]) < 1.0e-13)
+        if (math::Abs(augmented[pivot][column]) < 1.0e-13)
             return false;
         if (pivot != column)
             for (int item = column; item < 4; ++item)
@@ -2763,7 +2092,7 @@ DispersionCalibration collocateDispersion(
 
     const auto stretchedOmega = [=] (double partial)
     {
-        return omega0 * partial * exact::sqrt(
+        return omega0 * partial * math::Sqrt(
             (1.0 + inharmonicity * partial * partial)
             / (1.0 + inharmonicity));
     };
@@ -2794,8 +2123,8 @@ DispersionCalibration collocateDispersion(
         const double omega = stretchedOmega(anchors[index]);
         const double lossOmega = referenceLossOmega(omega, sampleRate);
         anchorOmega[index] = omega;
-        anchorBasis[index] = { std::cos(omega), std::sin(omega),
-                               std::cos(2.0 * omega), std::sin(2.0 * omega) };
+        math::SinCos(omega, anchorBasis[index].sine, anchorBasis[index].cosine);
+        math::SinCos(2.0 * omega, anchorBasis[index].sine2, anchorBasis[index].cosine2);
         anchorLag[index] = mixedOnePolePhase(broadCoefficient, broadMix,
                                              lossOmega)
             + mixedOnePolePhase(highCoefficient, highMix, lossOmega)
@@ -2818,7 +2147,7 @@ DispersionCalibration collocateDispersion(
     {
         double a1 = 0.0;
         double a2 = 0.0;
-        secondOrderAllpassCoefficients(omega0, decayRatio, poleRatio, a1, a2);
+        filters::SecondOrderAllpassCoefficients(omega0, decayRatio, poleRatio, a1, a2);
         for (int index = 0; index < 3; ++index)
             lags[index] = secondOrderAllpassPhase(a1, a2, anchorBasis[index]);
     };
@@ -2838,8 +2167,8 @@ DispersionCalibration collocateDispersion(
     };
     const auto maximumResidual = [] (const double residuals[3])
     {
-        return std::max({ exact::abs(residuals[0]), exact::abs(residuals[1]),
-                          exact::abs(residuals[2]) });
+        return std::max({ math::Abs(residuals[0]), math::Abs(residuals[1]),
+                          math::Abs(residuals[2]) });
     };
 
     // Nine damped Gauss-Newton steps on (delay, decayRatio, poleRatio)
@@ -2937,19 +2266,19 @@ DispersionCalibration collocateDispersion(
     {
         for (int round = 0; round < 4; ++round)
         {
-            splitAnchor = delayAnchor(values[0]);
+            splitAnchor = filters::Thiran2DelayAnchor(values[0]);
             refine(values);
-            if (delayAnchor(values[0]) == splitAnchor)
+            if (filters::Thiran2DelayAnchor(values[0]) == splitAnchor)
                 break;
         }
-        splitAnchor = delayAnchor(values[0]);
+        splitAnchor = filters::Thiran2DelayAnchor(values[0]);
     };
 
     double parameters[] { 128.0, startDecayRatio, startPoleRatio };
     {
         double a1 = 0.0;
         double a2 = 0.0;
-        secondOrderAllpassCoefficients(
+        filters::SecondOrderAllpassCoefficients(
             omega0, parameters[1], parameters[2], a1, a2);
         parameters[0] = tunedLoopDelay(
             fundamental, sampleRate, broadCoefficient, broadMix,
@@ -2982,7 +2311,7 @@ DispersionCalibration collocateDispersion(
                 break;
             double a1 = 0.0;
             double a2 = 0.0;
-            secondOrderAllpassCoefficients(
+            filters::SecondOrderAllpassCoefficients(
                 omega0, sweepDecayRatio, sweepPoleRatio, a1, a2);
             double candidate[] {
                 tunedLoopDelay(fundamental, sampleRate, broadCoefficient,
@@ -3011,7 +2340,7 @@ DispersionCalibration collocateDispersion(
     calibration.delay = parameters[0];
     calibration.decayRatio[0] = parameters[1];
     calibration.poleRatio[0] = parameters[2];
-    secondOrderAllpassCoefficients(omega0, parameters[1], parameters[2],
+    filters::SecondOrderAllpassCoefficients(omega0, parameters[1], parameters[2],
         calibration.a1[0], calibration.a2[0]);
     return calibration;
 }
@@ -3054,7 +2383,7 @@ DispersionPartials dispersionPartials(
     partials.omega0 = 2.0 * piDouble * fundamental / sampleRate;
     const auto stretched = [&] (int partial)
     {
-        return partials.omega0 * stretchedPartial(
+        return partials.omega0 * filters::StretchedPartial(
             static_cast<double>(partial), inharmonicity);
     };
     int highest = DispersionPartials::capacity;
@@ -3074,10 +2403,8 @@ DispersionPartials dispersionPartials(
             + constantLossLag(constantA1, constantA2, constantN1,
                               constantN2, omega)
             - 2.0 * piDouble * static_cast<double>(partial);
-        partials.cosine[index] = std::cos(omega);
-        partials.sine[index] = std::sin(omega);
-        partials.cosine2[index] = std::cos(2.0 * omega);
-        partials.sine2[index] = std::sin(2.0 * omega);
+        math::SinCos(omega, partials.sine[index], partials.cosine[index]);
+        math::SinCos(2.0 * omega, partials.sine2[index], partials.cosine2[index]);
         partials.weight[index] = partial == 1
             ? 30.0 : 1.0 / static_cast<double>(partial);
     }
@@ -3099,7 +2426,7 @@ constexpr int dispersionDesignValues = 1 + 2 * dispersionSectionCount;
 double dispersionReadLag(const DispersionPartials& partials, std::size_t item,
                          int anchor, const double coefficients[2]) noexcept
 {
-    return static_cast<double>(anchor + 2) * partials.omega[item] + 2.0 * std::atan2(
+    return static_cast<double>(anchor + 2) * partials.omega[item] + 2.0 * math::Atan2(
         -coefficients[0] * partials.sine[item] - coefficients[1] * partials.sine2[item],
         1.0 + coefficients[0] * partials.cosine[item] + coefficients[1] * partials.cosine2[item]);
 }
@@ -3109,7 +2436,7 @@ double dispersionSectionLag(const DispersionPartials& partials, std::size_t item
 {
     const double real = 1.0 + a1 * partials.cosine[item] + a2 * partials.cosine2[item];
     const double imaginary = -a1 * partials.sine[item] - a2 * partials.sine2[item];
-    return 2.0 * partials.omega[item] + 2.0 * std::atan2(imaginary, real);
+    return 2.0 * partials.omega[item] + 2.0 * math::Atan2(imaginary, real);
 }
 
 // secondLag, when given, is the second section's lag at each partial
@@ -3125,10 +2452,10 @@ void dispersionResiduals(
     double a1[dispersionSectionCount] {};
     double a2[dispersionSectionCount] {};
     for (int section = 0; section < dispersionSectionCount; ++section)
-        secondOrderAllpassCoefficients(omega0, x[1 + 2 * section],
+        filters::SecondOrderAllpassCoefficients(omega0, x[1 + 2 * section],
             x[2 + 2 * section], a1[section], a2[section]);
     double thiran[2] {};
-    thiranCoefficients(x[0] - static_cast<double>(anchor), thiran[0], thiran[1]);
+    filters::Thiran2Coefficients(x[0] - static_cast<double>(anchor), thiran[0], thiran[1]);
     for (int index = 0; index < partials.highest; ++index)
     {
         const auto item = static_cast<std::size_t>(index);
@@ -3157,19 +2484,21 @@ void dispersionJacobian(
 {
     const double omega0 = partials.omega0;
     double a1 = 0.0, a2 = 0.0;
-    secondOrderAllpassCoefficients(omega0, x[1], x[2], a1, a2);
+    filters::SecondOrderAllpassCoefficients(omega0, x[1], x[2], a1, a2);
     // The first section's coefficients' derivatives in its two ratios.
-    const double radius = std::exp(-omega0 * x[1]);
+    const double radius = math::Exp(-omega0 * x[1]);
     const double angle = omega0 * x[2];
-    const double a1ByDecay = 2.0 * omega0 * radius * std::cos(angle);
-    const double a1ByPole = 2.0 * omega0 * radius * std::sin(angle);
+    double sAngle = 0.0, cAngle = 1.0;
+    math::SinCos(angle, sAngle, cAngle);
+    const double a1ByDecay = 2.0 * omega0 * radius * cAngle;
+    const double a1ByPole = 2.0 * omega0 * radius * sAngle;
     const double a2ByDecay = -2.0 * omega0 * radius * radius;
     constexpr double delayStep = 1.0e-3;
     double longer[2] {}, shorter[2] {};
-    thiranCoefficients(x[0] + delayStep - static_cast<double>(anchor),
-                       longer[0], longer[1]);
-    thiranCoefficients(x[0] - delayStep - static_cast<double>(anchor),
-                       shorter[0], shorter[1]);
+    filters::Thiran2Coefficients(x[0] + delayStep - static_cast<double>(anchor),
+                                 longer[0], longer[1]);
+    filters::Thiran2Coefficients(x[0] - delayStep - static_cast<double>(anchor),
+                                 shorter[0], shorter[1]);
     for (int index = 0; index < partials.highest; ++index)
     {
         const auto item = static_cast<std::size_t>(index);
@@ -3197,7 +2526,7 @@ double worstPartialCents(const DispersionPartials& partials,
 {
     double worst = 0.0;
     for (int index = 1; index < partials.highest; ++index)
-        worst = std::max(worst, exact::abs(residuals[index]));
+        worst = std::max(worst, math::Abs(residuals[index]));
     return worst * centsPerWeightedRadian;
 }
 
@@ -3249,15 +2578,15 @@ void refineDispersionDesign(const DispersionPartials& partials,
         if (!(x[1 + 2 * section] > 0.0))
             continue;
         double a1 = 0.0, a2 = 0.0;
-        secondOrderAllpassCoefficients(partials.omega0, x[1 + 2 * section],
-                                      x[2 + 2 * section], a1, a2);
+        filters::SecondOrderAllpassCoefficients(partials.omega0, x[1 + 2 * section],
+                                                x[2 + 2 * section], a1, a2);
         for (int index = 0; index < count; ++index)
             secondLag[index] += dispersionSectionLag(partials,
                 static_cast<std::size_t>(index), a1, a2);
     }
     for (int round = 0; round < 4; ++round)
     {
-        const int anchor = delayAnchor(x[0]);
+        const int anchor = filters::Thiran2DelayAnchor(x[0]);
         double residuals[capacity] {};
         double jacobian[capacity][3] {};
         dispersionResiduals(partials, x, anchor, residuals, secondLag);
@@ -3326,7 +2655,7 @@ void refineDispersionDesign(const DispersionPartials& partials,
                 break;
             dispersionJacobian(partials, x, anchor, jacobian);
         }
-        if (delayAnchor(x[0]) == anchor)
+        if (filters::Thiran2DelayAnchor(x[0]) == anchor)
             break;
     }
 }
@@ -3391,7 +2720,7 @@ DispersionCalibration calibrateDispersion(
         DispersionSections sections;
         for (std::size_t section = 0; section < dispersionSectionCount; ++section)
         {
-            secondOrderAllpassCoefficients(omega0, design.decayRatio[section],
+            filters::SecondOrderAllpassCoefficients(omega0, design.decayRatio[section],
                 design.poleRatio[section], sections.a1[section],
                 sections.a2[section]);
         }
@@ -3417,7 +2746,7 @@ DispersionCalibration calibrateDispersion(
         bendingA1, bendingA2, constantA1, constantA2, constantN1,
             constantN2);
     const double fitted = static_cast<double>(partials.highest);
-    const double stiffness = 1.45 / (fitted * exact::sqrt(inharmonicity));
+    const double stiffness = 1.45 / (fitted * math::Sqrt(inharmonicity));
     // The worst integer partial of a design, in cents, with the delay that
     // makes its fundamental exact, as the loop will run it.
     const auto worstOf = [&] (DispersionCalibration& design)
@@ -3427,7 +2756,7 @@ DispersionCalibration calibrateDispersion(
             design.poleRatio[0], design.decayRatio[1], design.poleRatio[1],
             design.decayRatio[2], design.poleRatio[2] };
         double residuals[DispersionPartials::capacity] {};
-        dispersionResiduals(partials, x, delayAnchor(design.delay),
+        dispersionResiduals(partials, x, filters::Thiran2DelayAnchor(design.delay),
                             residuals);
         return worstPartialCents(partials, residuals);
     };
@@ -3461,9 +2790,9 @@ DispersionCalibration calibrateDispersion(
     {
         DispersionCalibration design;
         const double second = std::clamp(1.05 * stiffness, 0.5, 40.0);
-        design.decayRatio = { decay, second - std::log(share) / omega0 };
+        design.decayRatio = { decay, second - math::Log(share) / omega0 };
         design.poleRatio = { pole,
-                             2.95 * std::pow(second, 0.48) * fitted / 12.0 };
+                             2.95 * math::Pow(second, 0.48) * fitted / 12.0 };
         finish(design);
         double x[dispersionDesignValues] { design.delay, design.decayRatio[0], design.poleRatio[0],
                      design.decayRatio[1], design.poleRatio[1] };
@@ -3565,7 +2894,7 @@ DispersionCalibration calibrateDispersion(
                 {
                     thirdTrial.decayRatio[1] = std::clamp(1.05 * stiffness, 0.5, 40.0);
                     thirdTrial.poleRatio[1] = 2.95
-                        * std::pow(thirdTrial.decayRatio[1], 0.48) * fitted / 12.0;
+                        * math::Pow(thirdTrial.decayRatio[1], 0.48) * fitted / 12.0;
                 }
                 thirdTrial.decayRatio[2] = 3.0;
                 thirdTrial.poleRatio[2] = 5.0;
@@ -3667,7 +2996,7 @@ void AculeleEngine::restartRandomDraws() noexcept
 
 float AculeleEngine::clamp(float value, float low, float high) noexcept
 {
-    if (!exact::isfinite(value))
+    if (!math::IsFinite(value))
         return low;
     return std::max(low, std::min(high, value));
 }
@@ -3730,7 +3059,7 @@ PhysicalCalibration AculeleEngine::sanitise(
     const auto bounded = [] (float value, float low, float high,
                              float fallback) noexcept
     {
-        return exact::isfinite(value) ? std::clamp(value, low, high) : fallback;
+        return math::IsFinite(value) ? std::clamp(value, low, high) : fallback;
     };
     const auto material = [&] (const MaterialCalibration& value,
                                const MaterialCalibration& fallback) noexcept
@@ -3808,7 +3137,7 @@ AculeleEngine::openNotes(Tuning tuning) noexcept
 
 float AculeleEngine::midiFrequency(int midiNote) noexcept
 {
-    return 440.0f * std::exp2((static_cast<float>(midiNote) - 69.0f) / 12.0f);
+    return 440.0f * math::Exp2((static_cast<float>(midiNote) - 69.0f) / 12.0f);
 }
 
 float AculeleEngine::phaseDelayForOnePoleMix(float coefficient, float mix,
@@ -3819,8 +3148,9 @@ float AculeleEngine::phaseDelayForOnePoleMix(float coefficient, float mix,
 
     // H = (1-m) + m(1-c)/(1-c z^-1), evaluated directly so the
     // fractional-delay target includes the loss filter's actual phase.
-    const float cosine = std::cos(omega);
-    const float sine = std::sin(omega);
+    float sine = 0.0f;
+    float cosine = 1.0f;
+    math::SinCos(omega, sine, cosine);
     const float denominatorReal = 1.0f - coefficient * cosine;
     const float denominatorImag = coefficient * sine;
     const float denominatorNorm = denominatorReal * denominatorReal
@@ -3831,14 +3161,15 @@ float AculeleEngine::phaseDelayForOnePoleMix(float coefficient, float mix,
                         / denominatorNorm;
     const float real = (1.0f - mix) + mix * lowReal;
     const float imaginary = mix * lowImag;
-    return -std::atan2(imaginary, real) / omega;
+    return -math::Atan2(imaginary, real) / omega;
 }
 
 float AculeleEngine::magnitudeForOnePoleMix(float coefficient, float mix,
                                             float omega) noexcept
 {
-    const float cosine = std::cos(omega);
-    const float sine = std::sin(omega);
+    float sine = 0.0f;
+    float cosine = 1.0f;
+    math::SinCos(omega, sine, cosine);
     const float denominatorReal = 1.0f - coefficient * cosine;
     const float denominatorImag = coefficient * sine;
     const float denominatorNorm = denominatorReal * denominatorReal
@@ -3847,8 +3178,8 @@ float AculeleEngine::magnitudeForOnePoleMix(float coefficient, float mix,
                         / denominatorNorm;
     const float lowImag = -(1.0f - coefficient) * denominatorImag
                         / denominatorNorm;
-    return std::hypot((1.0f - mix) + mix * lowReal,
-                      mix * lowImag);
+    return static_cast<float>(math::Hypot((1.0f - mix) + mix * lowReal,
+                                          mix * lowImag));
 }
 
 float AculeleEngine::registeredPluckAperture(
@@ -3862,7 +3193,7 @@ float AculeleEngine::registeredPluckAperture(
 
     const float boundedLength = std::max(currentReferenceLength, 8.0f);
     return apertureSamples * apertureScale / referenceDelay
-        * std::pow(referenceDelay / boundedLength, exponent);
+        * static_cast<float>(math::Pow(referenceDelay / boundedLength, exponent));
 }
 
 void AculeleEngine::OnePole::configureRate(float referencePole,
@@ -3892,7 +3223,7 @@ void AculeleEngine::StringLoop::setCurrentDelay(float samples) noexcept
 {
     currentDelay = samples;
     delayProgress = samples;
-    delayProgressBits = exact::bits(samples);
+    delayProgressBits = math::BitsOf(samples);
 }
 
 void AculeleEngine::StringLoop::retireSecondDispersion() noexcept
@@ -4068,8 +3399,8 @@ void AculeleEngine::StringLoop::setIntrinsicCoefficients(
     // applied values, step bits or remaining deadline.
     bool targetChanged = false;
     for (std::size_t index = 0; index < target.size(); ++index)
-        targetChanged |= exact::bits(target[index])
-            != exact::bits(intrinsicCoefficientTarget[index]);
+        targetChanged |= math::BitsOf(target[index])
+            != math::BitsOf(intrinsicCoefficientTarget[index]);
     if (intrinsicCoefficientSamples > 0 && !targetChanged)
         return;
     if (targetChanged)
@@ -4085,7 +3416,7 @@ void AculeleEngine::StringLoop::setIntrinsicCoefficients(
         changed |= *applied[index] != target[index];
     if (transition && targetChanged && changed)
         intrinsicCoefficientSamples = std::max(transitionSamples,
-            std::max(1, static_cast<int>(std::ceil(currentDelay))));
+            std::max(1, static_cast<int>(math::Ceil(static_cast<double>(currentDelay)))));
     // Interpolation stays inside each section's Schur-stable coefficient
     // triangle, and both loss sections run in a form whose gain at DC is
     // exactly one for any coefficients (StringLoop::advance). This is a
@@ -4109,11 +3440,11 @@ void AculeleEngine::StringLoop::setLoopGain(float gain, bool transition,
     // transition. Recomputing an unchanged target's step from its rounded
     // current gain changes that trajectory.
     if (loopGainTransitionSamples > 0
-        && exact::bits(gain) == exact::bits(targetLoopGain))
+        && math::BitsOf(gain) == math::BitsOf(targetLoopGain))
         return;
     if (transition && gain != targetLoopGain && gain != loopGain)
         loopGainTransitionSamples = std::max(transitionSamples,
-            std::max(1, static_cast<int>(std::ceil(currentDelay))));
+            std::max(1, static_cast<int>(math::Ceil(static_cast<double>(currentDelay)))));
     targetLoopGain = gain;
     if (loopGainTransitionSamples > 0)
         // Continuous control revisions keep the remaining deadline; a new
@@ -4160,7 +3491,7 @@ ACULELE_FORCED_INLINE float AculeleEngine::FixedDerivative::process(float input,
     history[static_cast<std::size_t>(index)] = input;
     // sampleRateRatio samples span exactly the 48 kHz reference period, so
     // this finite difference already has one host-rate-independent scale.
-    const auto rateBits = exact::bits(sampleRateRatio);
+    const auto rateBits = math::BitsOf(sampleRateRatio);
     if (!geometryValid || rateBits != geometryRateBits)
     {
         const float historyDelay = AculeleEngine::clamp(
@@ -4219,18 +3550,18 @@ float AculeleEngine::FixedDerivative::processAcrossStep(
 ACULELE_FORCED_INLINE_BEGIN
 ACULELE_FORCED_INLINE float AculeleEngine::StringLoop::readDelay(float samples) noexcept
 {
-    const auto sampleBits = exact::bits(samples);
+    const auto sampleBits = math::BitsOf(samples);
     if (!readDelayValid || sampleBits != readDelayBits)
     {
         const float bounded = AculeleEngine::clamp(
             samples, 3.0f, static_cast<float>(static_cast<int>(delay.size()) - 3));
-        readDelayWhole = delayAnchor(bounded);
+        readDelayWhole = filters::Thiran2DelayAnchor(static_cast<double>(bounded));
         const float fraction = bounded - static_cast<float>(readDelayWhole);
-        if (exact::bits(fraction) != exact::bits(thiranFraction))
+        if (math::BitsOf(fraction) != math::BitsOf(thiranFraction))
         {
             double a1 = 0.0;
             double a2 = 0.0;
-            thiranCoefficients(static_cast<double>(fraction), a1, a2);
+            filters::Thiran2Coefficients(static_cast<double>(fraction), a1, a2);
             thiranFraction = fraction;
             thiranFirst = static_cast<float>(a1);
             thiranSecond = static_cast<float>(a2);
@@ -4343,7 +3674,7 @@ void AculeleEngine::StringLoop::switchLeadingDispersion(
     currentlyActive = active;
     const float bounded = AculeleEngine::clamp(
         currentDelay, 3.0f, static_cast<float>(static_cast<int>(delay.size()) - 3));
-    const int whole = delayAnchor(bounded);
+    const int whole = filters::Thiran2DelayAnchor(static_cast<double>(bounded));
     if (active)
     {
         // The next two outputs of the read at its present tap: the line
@@ -4429,19 +3760,17 @@ ACULELE_FORCED_INLINE float AculeleEngine::StringLoop::advanceDelayAndRead(
     // copies retain the precise progress of an already moving string.
     // A delay already at its target stays there: the follower below would
     // add zero and store the same values, so it is not run.
-    const auto currentBits = exact::bits(currentDelay);
-    if (currentBits != delayProgressBits || currentBits != exact::bits(targetDelay)
+    const auto currentBits = math::BitsOf(currentDelay);
+    if (currentBits != delayProgressBits || currentBits != math::BitsOf(targetDelay)
         || delayProgress != static_cast<double>(targetDelay))
     {
         if (currentBits != delayProgressBits)
             delayProgress = currentDelay;
-        const double nextDelay = delayProgress + static_cast<double>(delaySmoothing)
-            * (static_cast<double>(targetDelay) - delayProgress);
-        delayProgress = nextDelay == delayProgress
-            || exact::abs(static_cast<double>(targetDelay) - nextDelay) < 1.0e-4
-            ? static_cast<double>(targetDelay) : nextDelay;
+        delayProgress = control::SettlingGlide(
+            delayProgress, static_cast<double>(targetDelay),
+            static_cast<double>(delaySmoothing), 1.0e-4);
         currentDelay = static_cast<float>(delayProgress);
-        delayProgressBits = exact::bits(currentDelay);
+        delayProgressBits = math::BitsOf(currentDelay);
     }
     return readDelay(currentDelay);
 }
@@ -4452,7 +3781,7 @@ ACULELE_FORCED_INLINE void AculeleEngine::StringLoop::advanceReleaseGain(
     if (releaseGain != requestedReleaseGain)
     {
         requestedReleaseGain = releaseGain;
-        releaseGainStep = exact::abs(releaseGain - appliedReleaseGain)
+        releaseGainStep = math::Abs(releaseGain - appliedReleaseGain)
                         / std::max(currentDelay, 1.0f);
     }
     if (appliedReleaseGain < requestedReleaseGain)
@@ -4724,7 +4053,7 @@ ACULELE_FORCED_INLINE void AculeleEngine::StringLoop::advancePair(
 
 ACULELE_FORCED_INLINE void AculeleEngine::StringLoop::write(float value) noexcept
 {
-    if ((exact::bits(value) & 0x7fffffffu) - 0x0da24260u
+    if ((math::BitsOf(value) & 0x7fffffffu) - 0x0da24260u
         >= (0x7f800000u - 0x0da24260u))
         value = 0.0f;
     delay[static_cast<std::size_t>(writeIndex)] = value;
@@ -4836,10 +4165,10 @@ void AculeleEngine::StringLoopState::GestureContact::configure(
     float strength, int relaxationSamples) noexcept
 {
     const double r = AculeleEngine::clamp(strength, 0.0f, 0.22f);
-    const double c = -std::exp(-1.0 / std::max(1, relaxationSamples));
-    coupling = static_cast<float>(std::sqrt(r * (1.0 - c * c)));
+    const double c = -math::Exp(-1.0 / std::max(1, relaxationSamples));
+    coupling = static_cast<float>(math::Sqrt(r * (1.0 - c * c)));
     memoryGain = static_cast<float>(-c);
-    offsetScale = static_cast<float>(0.5 * std::sqrt(r * (1.0 - c) / (1.0 + c)));
+    offsetScale = static_cast<float>(0.5 * math::Sqrt(r * (1.0 - c) / (1.0 + c)));
     withdrawalSamples = std::max(1, relaxationSamples);
     withdrawalInverseSamples = 1.0f / static_cast<float>(withdrawalSamples);
     withdrawalScale = 1.0f;
@@ -4915,7 +4244,7 @@ void AculeleEngine::StringLoop::beginGestureContact(
     // The two supports remain disjoint at the existing endpoint limits.
     const float power = 0.5f * ((1.0f - a) * (1.0f - a) + a * a
                              + (1.0f - b) * (1.0f - b) + b * b);
-    const float scale = 1.0f / std::sqrt(power);
+    const float scale = 1.0f / math::Sqrt(power);
     gestureContact.spatialWeights = {
         (1.0f - a) * scale, a * scale,
         (1.0f - b) * scale, b * scale };
@@ -5037,9 +4366,9 @@ void AculeleEngine::BridgeLoad::advanceModes(float bodyForce,
         nextPastRock += mode.residueCross * heaveState
                       + mode.residueRock * rockState;
     }
-    pastHeave = exact::isfinite(nextPastHeave)
+    pastHeave = math::IsFinite(nextPastHeave)
         ? static_cast<float>(nextPastHeave) : 0.0f;
-    pastRock = exact::isfinite(nextPastRock)
+    pastRock = math::IsFinite(nextPastRock)
         ? static_cast<float>(nextPastRock) : 0.0f;
 }
 
@@ -5089,7 +4418,7 @@ void AculeleEngine::BridgeLoad::process(const BridgeDrive& drive) noexcept
     const float b1 = drive.incidentRock;
     if (silent && pastHeave == 0.0f && pastRock == 0.0f
         && b0 == 0.0f && b1 == 0.0f
-        && exact::isfinite(g00) && exact::isfinite(g01) && exact::isfinite(g11))
+        && math::IsFinite(g00) && math::IsFinite(g01) && math::IsFinite(g11))
     {
         displacement = 0.0f;
         rotation = 0.0f;
@@ -5108,8 +4437,8 @@ void AculeleEngine::BridgeLoad::process(const BridgeDrive& drive) noexcept
     const float r0 = immediateHeave * b0 + immediateCross * b1 + pastHeave;
     const float r1 = immediateCross * b0 + immediateRock * b1 + pastRock;
     const float determinant = m00 * m11 - m01 * m10;
-    if (!(exact::abs(determinant) > 1.0e-12f) || !exact::isfinite(b0)
-        || !exact::isfinite(b1))
+    if (!(math::Abs(determinant) > 1.0e-12f) || !math::IsFinite(b0)
+        || !math::IsFinite(b1))
     {
         reset();
         return;
@@ -5117,7 +4446,7 @@ void AculeleEngine::BridgeLoad::process(const BridgeDrive& drive) noexcept
 
     const float nextDisplacement = (r0 * m11 - r1 * m01) / determinant;
     const float nextRotation = (r1 * m00 - r0 * m10) / determinant;
-    if (!exact::isfinite(nextDisplacement) || !exact::isfinite(nextRotation))
+    if (!math::IsFinite(nextDisplacement) || !math::IsFinite(nextRotation))
     {
         reset();
         return;
@@ -5145,7 +4474,7 @@ void AculeleEngine::prepare(double sampleRate, int)
     // Only a rate that is no rate at all falls back to 48 kHz; a finite one
     // outside the modelled range is held at its nearer bound, so pitch moves
     // continuously across it instead of jumping at 8 kHz.
-    if (!exact::isfinite(sampleRate) || sampleRate <= 0.0)
+    if (!math::IsFinite(sampleRate) || sampleRate <= 0.0)
         sampleRate = 48000.0;
     sampleRate_ = std::clamp(sampleRate, 8000.0, maximumSupportedSampleRate);
     // Low-rate reconstruction can exceed the sample peak. The reviewed
@@ -5158,7 +4487,7 @@ void AculeleEngine::prepare(double sampleRate, int)
     constexpr double lowRateOutputReserveDb = 3.3;
     lowRateOutputReserve_ = sampleRate_ < 44100.0;
     outputLimiterDrive_ = lowRateOutputReserve_
-        ? static_cast<float>(std::pow(10.0, lowRateOutputReserveDb / 20.0)) : 1.0f;
+        ? static_cast<float>(math::DecibelsToGain(lowRateOutputReserveDb)) : 1.0f;
     outputLimiterReturn_ = 1.0f / outputLimiterDrive_;
     auto outputCompressor = protocodus::kVuGuard;
     if (lowRateOutputReserve_)
@@ -5188,26 +4517,26 @@ void AculeleEngine::prepare(double sampleRate, int)
     ++voiceConfigurationGeneration_;
     inverseSampleRate_ = static_cast<float>(1.0 / sampleRate_);
     sampleRateRatio_ = static_cast<float>(sampleRate_) / 48000.0f;
-    sqrtSampleRateRatio_ = exact::sqrt(sampleRateRatio_);
+    sqrtSampleRateRatio_ = math::Sqrt(sampleRateRatio_);
     inverseSampleRateRatio_ = 48000.0f / static_cast<float>(sampleRate_);
-    releaseStepPole_ = static_cast<float>(std::exp(-1.0 / (0.010 * sampleRate_)));
-    releaseStepSamples_ = static_cast<int>(std::ceil(0.4 * sampleRate_));
+    releaseStepPole_ = static_cast<float>(math::Exp(-1.0 / (0.010 * sampleRate_)));
+    releaseStepSamples_ = static_cast<int>(math::Ceil(0.4 * sampleRate_));
     preparePiezoSaddleBank();
     piezoPreamp_.Prepare(sampleRate_);
     configurePiezoUnit();
     piezoStringWeights_ = PiezoDesign::stringWeights;
-    delaySmoothing_ = 1.0f - std::exp(-1.0f
+    delaySmoothing_ = 1.0f - math::Exp(-1.0f
         / (0.006f * static_cast<float>(sampleRate_)));
-    retuneSectionSamples_ = static_cast<int>(std::ceil(0.030 * sampleRate_));
-    parameterSmoothing_ = 1.0f - std::exp(-1.0f
+    retuneSectionSamples_ = static_cast<int>(math::Ceil(0.030 * sampleRate_));
+    parameterSmoothing_ = 1.0f - math::Exp(-1.0f
         / (0.020f * static_cast<float>(sampleRate_)));
     // The bridge hand is reconfigured at control rate, so its follower runs
     // there too; 15 ms is a hand arriving, not a step.
-    palmMuteSmoothing_ = 1.0f - std::exp(-static_cast<float>(controlPeriod)
+    palmMuteSmoothing_ = 1.0f - math::Exp(-static_cast<float>(controlPeriod)
         / (0.015f * static_cast<float>(sampleRate_)));
     // Preserve the former 48 kHz pole as an 8.323 ms physical-time follower.
-    levelSmoothing_ = -std::expm1(std::log1p(-0.0025f)
-        * 48000.0f / static_cast<float>(sampleRate_));
+    levelSmoothing_ = static_cast<float>(-math::Expm1(math::Log1p(-0.0025)
+        * 48000.0 / sampleRate_));
     bodyModelFadeStep_ = 1.0f
         / (0.040f * static_cast<float>(sampleRate_));
     bridgeLoadFadeStep_ = 1.0f
@@ -5267,7 +4596,7 @@ void AculeleEngine::reset() noexcept
     const bool keepsReady = wasReady && previous.shape == parameters_.shape
         && previous.strings == parameters_.strings
         && previous.tuning == parameters_.tuning
-        && exact::bits(previous.stringAge) == exact::bits(parameters_.stringAge);
+        && math::BitsOf(previous.stringAge) == math::BitsOf(parameters_.stringAge);
     ++voiceConfigurationGeneration_;
     bodyAmount_ = parameters_.bodyAmount;
     width_ = parameters_.stereoWidth;
@@ -5446,7 +4775,7 @@ void AculeleEngine::settleSuspendedParameters() noexcept
 
 void AculeleEngine::setTempoBpm(double bpm) noexcept
 {
-    const double next = exact::isfinite(bpm) && bpm > 0.0 ? bpm : 120.0;
+    const double next = math::IsFinite(bpm) && bpm > 0.0 ? bpm : 120.0;
     if (next == tempoBpm_)
         return;
     // No accumulated floating-point beat clock: each pending note is
@@ -5476,12 +4805,13 @@ void AculeleEngine::setMasterTuneCents(float cents) noexcept
     // The host owns this reference, independently of MIDI controller resets.
     // Reason supplies +/-100 cents. Bound this retensioning control to that
     // host range; wide performance gestures belong to the separate wheels.
-    const float semitones = exact::isfinite(cents)
+    const float semitones = math::IsFinite(cents)
         ? 0.01f * clamp(cents, -100.0f, 100.0f) : 0.0f;
     if (semitones == masterTuneSemitones_)
         return;
     masterTuneSemitones_ = semitones;
-    masterTuneRatio_ = semitones == 0.0f ? 1.0f : std::exp2(semitones / 12.0f);
+    masterTuneRatio_ = semitones == 0.0f ? 1.0f
+        : static_cast<float>(math::Exp2(static_cast<double>(semitones) / 12.0));
     ++voiceConfigurationGeneration_;
     if (!prepared_)
         return;
@@ -5568,14 +4898,14 @@ void AculeleEngine::applyDiscreteParameters(bool force) noexcept
         || next.bodyMaterial != parameters_.bodyMaterial;
     const bool bodyChanged = force || shapeChanged;
     const bool ageChanged = force
-        || exact::abs(next.stringAge - parameters_.stringAge) > 1.0e-5f;
+        || math::Abs(next.stringAge - parameters_.stringAge) > 1.0e-5f;
     // A string set or a body size (its scale length) restrings the
     // instrument as a tuning does: every string's tension and impedance move.
     const bool tuningChanged = force || next.tuning != parameters_.tuning
         || next.strings != parameters_.strings || next.shape != parameters_.shape;
     if (tuningChanged
         || shapeChanged
-        || exact::bits(next.stringAge) != exact::bits(parameters_.stringAge))
+        || math::BitsOf(next.stringAge) != math::BitsOf(parameters_.stringAge))
         ++voiceConfigurationGeneration_;
     // What each string presented to the junction, for a retune under a
     // ringing chord (below).
@@ -5711,7 +5041,7 @@ void AculeleEngine::applyDiscreteParameters(bool force) noexcept
             const float before = previousImpedance[static_cast<std::size_t>(string)];
             const float after = voice.characteristicImpedance;
             if (!(before > 0.0f && after > 0.0f)
-                || !exact::isfinite(before / after))
+                || !math::IsFinite(before / after))
                 continue;
             // A retune keeps its strings' waves as they are, and a retuned
             // string's port moves to its new impedance at the delay's own
@@ -5760,7 +5090,7 @@ void AculeleEngine::scaleStoredWaves(Voice& voice, float gain) noexcept
 void AculeleEngine::updateControlState() noexcept
 {
     palmMute_ += palmMuteSmoothing_ * (targetPalmMute_ - palmMute_);
-    if (exact::abs(targetPalmMute_ - palmMute_) < 1.0e-6f)
+    if (math::Abs(targetPalmMute_ - palmMute_) < 1.0e-6f)
         palmMute_ = targetPalmMute_;
     if (vibrato_ > 0.0f)
     {
@@ -5823,7 +5153,7 @@ float AculeleEngine::captureVoicingGain(float frequency) noexcept
     for (const auto& fitted : detail::captureVoicingSections)
     {
         const auto section = detail::balancedOriginalCaptureSection(fitted);
-        const double a = std::pow(10.0, static_cast<double>(section.gainDb) / 40.0);
+        const double a = math::Exp10(static_cast<double>(section.gainDb) / 40.0);
         const double w = static_cast<double>(frequency)
             / static_cast<double>(section.frequencyHz);
         const double q = static_cast<double>(section.q);
@@ -5839,7 +5169,7 @@ float AculeleEngine::captureVoicingGain(float frequency) noexcept
         {
             // Low shelf A (s^2 + sqrt(A)/Q s + A) / (A s^2 + sqrt(A)/Q s + 1);
             // the high shelf swaps the two quadratics' outer terms.
-            const double slope = std::sqrt(a) * w / q;
+            const double slope = math::Sqrt(a) * w / q;
             const double lowEdge = (a - w2) * (a - w2);
             const double highEdge = (1.0 - a * w2) * (1.0 - a * w2);
             const bool low = section.kind == detail::CaptureVoicingKind::LowShelf;
@@ -5848,9 +5178,9 @@ float AculeleEngine::captureVoicingGain(float frequency) noexcept
         }
         power *= numerator / denominator;
     }
-    return static_cast<float>(std::sqrt(power)
-        * std::pow(10.0, (static_cast<double>(detail::captureVoicingLevelDb)
-            + detail::originalCaptureLevelAdjustmentDb) / 20.0));
+    return static_cast<float>(math::Sqrt(power)
+        * math::DecibelsToGain(static_cast<double>(detail::captureVoicingLevelDb)
+            + detail::originalCaptureLevelAdjustmentDb));
 }
 
 void AculeleEngine::configureBody() noexcept
@@ -5966,7 +5296,7 @@ void AculeleEngine::buildBodyConfiguration(BodyConfiguration& configuration,
     // Keep the original observations until their high-band statistical
     // continuation has been generated. The audition mixed completed banks;
     // regenerating its power density from the blend would be a different model.
-    std::array<std::array<std::complex<float>, 4>, bodyModeCount> captured {};
+    std::array<std::array<math::Complex, 4>, bodyModeCount> captured {};
     const auto place = [&] (const detail::MeasuredBodyMode& measured, int index,
                             const BodyShapeMorph& layerMorph, float share, int spatialMode)
     {
@@ -5999,27 +5329,27 @@ void AculeleEngine::buildBodyConfiguration(BodyConfiguration& configuration,
         const bool staticAtThisRate = !audibleAtThisRate && frequency < bankTop;
         frequency = clamp(frequency, 45.0f, staticAtThisRate ? bankTop : highestMode);
 
-        const float upper = clamp(std::log2(std::max(frequency, 120.0f)
+        const float upper = clamp(math::Log2(std::max(frequency, 120.0f)
             / 120.0f) / 6.0f, 0.0f, 1.0f);
         // A body stays against the player throughout a held note and its
         // release. This fixed passive loss is not a key-up envelope.
         const float q = loadedRadiationQ(engine, morph, index, performanceRealism_.playerBodyLoading);
-        const auto pole = staticAtThisRate ? std::complex<float>()
+        const auto pole = staticAtThisRate ? math::Complex()
             : radiationDigitalPole(frequency, q, static_cast<float>(sampleRate));
-        mode.poleReal = pole.real();
-        mode.poleImaginary = audibleAtThisRate ? pole.imag() : 0.0f;
+        mode.poleReal = static_cast<float>(pole.Real());
+        mode.poleImaginary = audibleAtThisRate ? static_cast<float>(pole.Imag()) : 0.0f;
 
         const float bassTilt = 1.0f + (anchor.bass - 1.0f)
-            * std::exp(-frequency / 520.0f);
-        const float brilliance = std::pow(woodFactors.brightness, upper);
+            * math::Exp(-frequency / 520.0f);
+        const float brilliance = static_cast<float>(math::Pow(woodFactors.brightness, upper));
         // Coupled low-mode pressure residues already include the material's
         // eigenvector and frequency changes. Only higher plate modes use
         // the statistically averaged frequency/mass residue law.
         const float materialRadiation = measured.frequency < lowBodyGroupUpperHz
             || measured.frequency <= morph.t1UpperHz ? 1.0f : woodFactors.radiation;
-        const float residueTilt = std::exp2(
+        const float residueTilt = math::Exp2(
             physicalCalibration_.residueTiltDbPerOctave
-            * std::log2(frequency / 1000.0f) / 6.02059991f);
+            * math::Log2(frequency / 1000.0f) / 6.02059991f);
         float drive = audibleAtThisRate || staticAtThisRate
             ? anchor.volume * shapeLevel
                 * materialRadiation
@@ -6037,9 +5367,9 @@ void AculeleEngine::buildBodyConfiguration(BodyConfiguration& configuration,
         // Q also needs s_reference/s_loaded. At fixed Q that continuous-pole
         // factor cancels, preserving the previous path exactly when disabled.
         const float referenceRate = 48000.0f;
-        const std::complex<float> referencePole = std::polar(
-            std::exp(-pi * frequency / (engine.q * referenceRate)),
-            twoPi * frequency / referenceRate);
+        const math::Complex referencePole = math::Polar(
+            math::Exp(-static_cast<double>(pi) * frequency / (engine.q * referenceRate)),
+            static_cast<double>(twoPi) * frequency / referenceRate);
         // That hold droops by sinc(pi f / rate) at the mode, which the 48 kHz
         // fit absorbed at 48 kHz; keep the 48 kHz level at other rates rather
         // than the 48 kHz droop (+0.36 dB at 9 kHz at 96 kHz). One exactly
@@ -6049,24 +5379,24 @@ void AculeleEngine::buildBodyConfiguration(BodyConfiguration& configuration,
         const auto holdGain = [frequency] (double rate)
         {
             const double x = static_cast<double>(pi) * static_cast<double>(frequency) / rate;
-            return x == 0.0 ? 1.0 : std::sin(x) / x;
+            return x == 0.0 ? 1.0 : math::Sin(x) / x;
         };
         const float holdDroop = sampleRate == 48000.0 || staticAtThisRate ? 1.0f
             : static_cast<float>(holdGain(48000.0) / holdGain(sampleRate));
-        std::complex<float> residueRateScale
-            = (pole - 1.0f) / (referencePole - 1.0f) * holdDroop;
+        math::Complex residueRateScale
+            = (pole - 1.0) / (referencePole - 1.0) * static_cast<double>(holdDroop);
         if (q != engine.q)
         {
-            const std::complex<float> referenceContinuousPole(
+            const math::Complex referenceContinuousPole(
                 -pi * frequency / engine.q, twoPi * frequency);
-            const std::complex<float> loadedContinuousPole(
+            const math::Complex loadedContinuousPole(
                 -pi * frequency / q, twoPi * frequency);
             residueRateScale *= referenceContinuousPole / loadedContinuousPole;
         }
         const auto scaledResidue = [playedDrive, residueRateScale]
             (float real, float imaginary)
         {
-            return playedDrive * std::complex<float>(real, imaginary)
+            return static_cast<double>(playedDrive) * math::Complex(real, imaginary)
                 * residueRateScale;
         };
         // Original treble/upper-bout observation, including the authored
@@ -6075,51 +5405,53 @@ void AculeleEngine::buildBodyConfiguration(BodyConfiguration& configuration,
         // Acustra's +12 dB on its measured air mode matched a dreadnought's
         // E2 and A#2 recordings; no ukulele recording asks for it, so the
         // ukulele's A0 keeps the coupled morph's own level.
-        const float airGain = lowBodyMode && ukuleleAirModeBoost
-            ? physicalCalibration_.lowBodyModeGain : 1.0f;
+        const double airGain = lowBodyMode && ukuleleAirModeBoost
+            ? static_cast<double>(physicalCalibration_.lowBodyModeGain) : 1.0;
         const auto left = airGain * scaledResidue(
             measured.leftReal, measured.leftImaginary);
         const auto right = scaledResidue(
             measured.upperReal, measured.upperImaginary);
-        mode.leftReal = left.real();
-        mode.leftImaginary = left.imag();
-        mode.rightReal = right.real();
-        mode.rightImaginary = right.imag();
+        mode.leftReal = static_cast<float>(left.Real());
+        mode.leftImaginary = static_cast<float>(left.Imag());
+        mode.rightReal = static_cast<float>(right.Real());
+        mode.rightImaginary = static_cast<float>(right.Imag());
         const auto leftMoment = airGain * scaledResidue(
             measured.leftMomentReal, measured.leftMomentImaginary);
         const auto rightMoment = scaledResidue(
             measured.upperMomentReal, measured.upperMomentImaginary);
-        mode.leftMomentReal = leftMoment.real();
-        mode.leftMomentImaginary = leftMoment.imag();
-        mode.rightMomentReal = rightMoment.real();
-        mode.rightMomentImaginary = rightMoment.imag();
+        mode.leftMomentReal = static_cast<float>(leftMoment.Real());
+        mode.leftMomentImaginary = static_cast<float>(leftMoment.Imag());
+        mode.rightMomentReal = static_cast<float>(rightMoment.Real());
+        mode.rightMomentImaginary = static_cast<float>(rightMoment.Imag());
         const auto spatial = spatialMode >= 0
             ? studioLowModeObservation(shape, spatialMode, frequency, q)
-            : std::array<std::complex<float>, 2> {};
+            : std::array<math::Complex, 2> {};
         auto& observation = captured[static_cast<std::size_t>(slot - 1)];
         for (int input = 0; input < 2; ++input)
         {
             const auto treble = input == 0
-                ? std::complex<float>(measured.leftReal, measured.leftImaginary)
-                : std::complex<float>(measured.leftMomentReal, measured.leftMomentImaginary);
+                ? math::Complex(measured.leftReal, measured.leftImaginary)
+                : math::Complex(measured.leftMomentReal, measured.leftMomentImaginary);
             const auto bass = input == 0
-                ? std::complex<float>(measured.rightReal, measured.rightImaginary)
-                : std::complex<float>(measured.rightMomentReal, measured.rightMomentImaginary);
+                ? math::Complex(measured.rightReal, measured.rightImaginary)
+                : math::Complex(measured.rightMomentReal, measured.rightMomentImaginary);
             const auto upperBout = input == 0
-                ? std::complex<float>(measured.upperReal, measured.upperImaginary)
-                : std::complex<float>(measured.upperMomentReal, measured.upperMomentImaginary);
+                ? math::Complex(measured.upperReal, measured.upperImaginary)
+                : math::Complex(measured.upperMomentReal, measured.upperMomentImaginary);
             // .4 original + .2 unboosted treble + .1 measured blend. The
             // three .1 compensated spatial variants retain the original
             // observation outside their identified A0/T1 modes.
-            const float originalShare = spatialMode >= 0 ? 0.4f : 0.7f;
-            const auto leftPressure = (originalShare * airGain + 0.25f) * treble
-                + 0.05f * upperBout + spatial[static_cast<std::size_t>(input)];
-            const auto rightPressure = (originalShare + 0.05f) * upperBout
-                + 0.2f * treble + 0.05f * bass + spatial[static_cast<std::size_t>(input)];
+            const double originalShare = spatialMode >= 0 ? 0.4 : 0.7;
+            const auto leftPressure = (originalShare * airGain + 0.25) * treble
+                + 0.05 * upperBout + spatial[static_cast<std::size_t>(input)];
+            const auto rightPressure = (originalShare + 0.05) * upperBout
+                + 0.2 * treble + 0.05 * bass + spatial[static_cast<std::size_t>(input)];
             observation[static_cast<std::size_t>(2 * input)]
-                = scaledResidue(leftPressure.real(), leftPressure.imag());
+                = scaledResidue(static_cast<float>(leftPressure.Real()),
+                                static_cast<float>(leftPressure.Imag()));
             observation[static_cast<std::size_t>(2 * input + 1)]
-                = scaledResidue(rightPressure.real(), rightPressure.imag());
+                = scaledResidue(static_cast<float>(rightPressure.Real()),
+                                static_cast<float>(rightPressure.Imag()));
         }
     };
     // Steel on its Original guitar plays the blend (SteelBodyBlend.h): g21's
@@ -6167,7 +5499,7 @@ void AculeleEngine::buildBodyConfiguration(BodyConfiguration& configuration,
             const auto& mode = configuration.modes[static_cast<std::size_t>(index)];
             if (mode.poleImaginary == 0.0f)
                 continue;
-            top = std::max(top, std::atan2(mode.poleImaginary, mode.poleReal)
+            top = std::max(top, math::Atan2(mode.poleImaginary, mode.poleReal)
                 * rate / twoPi);
         }
         // Power density of each residue set over the top octave, from the
@@ -6179,7 +5511,7 @@ void AculeleEngine::buildBodyConfiguration(BodyConfiguration& configuration,
         {
             const auto& mode = configuration.modes[static_cast<std::size_t>(index)];
             if (mode.poleImaginary != 0.0f
-                && std::atan2(mode.poleImaginary, mode.poleReal) * rate / twoPi
+                && math::Atan2(mode.poleImaginary, mode.poleReal) * rate / twoPi
                     >= 0.5f * top)
                 ++referenceCount;
         }
@@ -6187,31 +5519,31 @@ void AculeleEngine::buildBodyConfiguration(BodyConfiguration& configuration,
         for (int point = 0; point < points && referenceCount >= 8; ++point)
         {
             const double frequency = 0.5 * top * (1.0 + (point + 0.5) / points);
-            const std::complex<double> inverseZ = std::polar(1.0,
-                -2.0 * 3.14159265358979323846 * frequency / rate);
-            std::array<std::complex<double>, 4> response {};
+            const math::Complex inverseZ = math::Polar(1.0,
+                -2.0 * math::kPi * frequency / rate);
+            std::array<math::Complex, 4> response {};
             for (int index = 0; index < ownCount; ++index)
             {
                 const auto& mode = configuration.modes[static_cast<std::size_t>(index)];
                 if (mode.poleImaginary == 0.0f)
                     continue;
-                const std::complex<double> pole(mode.poleReal, mode.poleImaginary);
-                const std::complex<double> direct = 1.0 / (1.0 - pole * inverseZ);
-                const std::complex<double> mirror = 1.0 / (1.0 - std::conj(pole) * inverseZ);
+                const math::Complex pole(mode.poleReal, mode.poleImaginary);
+                const math::Complex direct = 1.0 / (1.0 - pole * inverseZ);
+                const math::Complex mirror = 1.0 / (1.0 - math::Conj(pole) * inverseZ);
                 const float parts[8] { mode.leftReal, mode.leftImaginary,
                     mode.rightReal, mode.rightImaginary, mode.leftMomentReal,
                     mode.leftMomentImaginary, mode.rightMomentReal,
                     mode.rightMomentImaginary };
                 for (int part = 0; part < 4; ++part)
                 {
-                    const std::complex<double> residue(parts[2 * part], parts[2 * part + 1]);
+                    const math::Complex residue(parts[2 * part], parts[2 * part + 1]);
                     response[static_cast<std::size_t>(part)]
-                        += residue * direct + std::conj(residue) * mirror;
+                        += residue * direct + math::Conj(residue) * mirror;
                 }
             }
             for (int part = 0; part < 4; ++part)
                 density[static_cast<std::size_t>(part)]
-                    += std::norm(response[static_cast<std::size_t>(part)]) / points;
+                    += math::Norm(response[static_cast<std::size_t>(part)]) / points;
         }
         // Mean |H|^2 over the octave is energy x rate / bandwidth for
         // uncorrelated modes: the density per hertz, in energy. The bank's
@@ -6226,7 +5558,7 @@ void AculeleEngine::buildBodyConfiguration(BodyConfiguration& configuration,
         for (auto& value : density)
             value *= 0.5 * top / referenceRate;
         const double referenceWidth = 0.5 * top;
-        const float step = std::exp2(1.0f / radiationContinuationStepsPerOctave);
+        const float step = math::Exp2(1.0f / radiationContinuationStepsPerOctave);
         const float q = 1.0f / (step - 1.0f);
         const float highest = std::min(radiationContinuationTopHz, 0.45f * rate);
         const float tilt = radiationContinuationDbPerOctave;
@@ -6237,29 +5569,30 @@ void AculeleEngine::buildBodyConfiguration(BodyConfiguration& configuration,
              frequency *= step)
         {
             auto& mode = configuration.modes[static_cast<std::size_t>(slot++)];
-            const float radius = std::exp(-pi * frequency / (q * rate));
-            const std::complex<float> pole = std::polar(radius,
-                twoPi * frequency / rate);
-            mode.poleReal = pole.real();
-            mode.poleImaginary = pole.imag();
-            const float referenceRadius = std::exp(-pi * frequency
+            const float radius = math::Exp(-pi * frequency / (q * rate));
+            const math::Complex pole = math::Polar(static_cast<double>(radius),
+                static_cast<double>(twoPi) * frequency / rate);
+            mode.poleReal = static_cast<float>(pole.Real());
+            mode.poleImaginary = static_cast<float>(pole.Imag());
+            const float referenceRadius = math::Exp(-pi * frequency
                 / (q * referenceRate));
-            const std::complex<float> referencePole = std::polar(
-                referenceRadius, twoPi * frequency / referenceRate);
+            const math::Complex referencePole = math::Polar(
+                static_cast<double>(referenceRadius),
+                static_cast<double>(twoPi) * frequency / referenceRate);
             const auto holdGain = [frequency] (double at)
             {
                 const double x = static_cast<double>(pi)
                     * static_cast<double>(frequency) / at;
-                return std::sin(x) / x;
+                return math::Sin(x) / x;
             };
-            const std::complex<float> rateScale = rate == referenceRate
-                ? std::complex<float>(1.0f, 0.0f)
-                : (pole - 1.0f) / (referencePole - 1.0f)
-                    * static_cast<float>(holdGain(referenceRate) / holdGain(rate));
+            const math::Complex rateScale = rate == referenceRate
+                ? math::Complex(1.0, 0.0)
+                : (pole - 1.0) / (referencePole - 1.0)
+                    * (holdGain(referenceRate) / holdGain(rate));
             // This mode's bandwidth share of the density, as energy.
             const double spacing = frequency * (step - 1.0f / step) * 0.5;
-            const double level = std::pow(10.0, tilt / 20.0
-                * std::log2(frequency / top));
+            const double level = math::Pow(10.0, tilt / 20.0
+                * math::Log2(static_cast<double>(frequency) / top));
             const double energyToResidue = 1.0
                 - static_cast<double>(referenceRadius) * referenceRadius;
             float* parts[8] { &mode.leftReal, &mode.leftImaginary,
@@ -6268,15 +5601,17 @@ void AculeleEngine::buildBodyConfiguration(BodyConfiguration& configuration,
                 &mode.rightMomentImaginary };
             for (int part = 0; part < 4; ++part)
             {
-                const double magnitude = level * std::sqrt(
+                const double magnitude = level * math::Sqrt(
                     density[static_cast<std::size_t>(part)] / referenceWidth
                     * spacing * energyToResidue);
                 const float phase = twoPi * random();
-                const std::complex<float> residue = std::complex<float>(
-                    static_cast<float>(magnitude) * std::cos(phase),
-                    static_cast<float>(magnitude) * std::sin(phase)) * rateScale;
-                *parts[2 * part] = residue.real();
-                *parts[2 * part + 1] = residue.imag();
+                float sPhase = 0.0f, cPhase = 1.0f;
+                math::SinCos(phase, sPhase, cPhase);
+                const math::Complex residue = math::Complex(
+                    magnitude * cPhase,
+                    magnitude * sPhase) * rateScale;
+                *parts[2 * part] = static_cast<float>(residue.Real());
+                *parts[2 * part + 1] = static_cast<float>(residue.Imag());
             }
         }
         while (slot < continuationEnd)
@@ -6299,23 +5634,23 @@ void AculeleEngine::buildBodyConfiguration(BodyConfiguration& configuration,
             for (int input = 0; input < 2; ++input)
             {
                 const auto left = input == 0
-                    ? std::complex<float>(mode.leftReal, mode.leftImaginary)
-                    : std::complex<float>(mode.leftMomentReal, mode.leftMomentImaginary);
+                    ? math::Complex(mode.leftReal, mode.leftImaginary)
+                    : math::Complex(mode.leftMomentReal, mode.leftMomentImaginary);
                 const auto right = input == 0
-                    ? std::complex<float>(mode.rightReal, mode.rightImaginary)
-                    : std::complex<float>(mode.rightMomentReal, mode.rightMomentImaginary);
-                observation[static_cast<std::size_t>(2 * input)] = 0.95f * left + 0.05f * right;
-                observation[static_cast<std::size_t>(2 * input + 1)] = 0.25f * left + 0.75f * right;
+                    ? math::Complex(mode.rightReal, mode.rightImaginary)
+                    : math::Complex(mode.rightMomentReal, mode.rightMomentImaginary);
+                observation[static_cast<std::size_t>(2 * input)] = 0.95 * left + 0.05 * right;
+                observation[static_cast<std::size_t>(2 * input + 1)] = 0.25 * left + 0.75 * right;
             }
         }
-        mode.leftReal = observation[0].real();
-        mode.leftImaginary = observation[0].imag();
-        mode.rightReal = observation[1].real();
-        mode.rightImaginary = observation[1].imag();
-        mode.leftMomentReal = observation[2].real();
-        mode.leftMomentImaginary = observation[2].imag();
-        mode.rightMomentReal = observation[3].real();
-        mode.rightMomentImaginary = observation[3].imag();
+        mode.leftReal = static_cast<float>(observation[0].Real());
+        mode.leftImaginary = static_cast<float>(observation[0].Imag());
+        mode.rightReal = static_cast<float>(observation[1].Real());
+        mode.rightImaginary = static_cast<float>(observation[1].Imag());
+        mode.leftMomentReal = static_cast<float>(observation[2].Real());
+        mode.leftMomentImaginary = static_cast<float>(observation[2].Imag());
+        mode.rightMomentReal = static_cast<float>(observation[3].Real());
+        mode.rightMomentImaginary = static_cast<float>(observation[3].Imag());
     }
     // Between 1 and 4.4 kHz the measured ukulele had about three times the
     // modes the scaled bank places there (plateBandModes), and the bank's
@@ -6345,12 +5680,13 @@ void AculeleEngine::buildBodyConfiguration(BodyConfiguration& configuration,
     int bandEnd = count;
     {
         const float rate = static_cast<float>(sampleRate);
-        const float sixthOctave = std::exp2(1.0f / 6.0f);
+        const float sixthOctave = math::Exp2(1.0f / 6.0f);
         const float spreadQ = 1.0f / (sixthOctave - 1.0f / sixthOctave);
         constexpr float modesPerHz = plateBandModes / (plateBandHighHz - plateBandLowHz);
         const auto qOf = [rate] (const BodyMode& mode, float hz)
         {
-            return -pi * hz / (rate * std::log(std::hypot(mode.poleReal, mode.poleImaginary)));
+            return -pi * hz / (rate * math::Log(static_cast<float>(
+                math::Hypot(mode.poleReal, mode.poleImaginary))));
         };
         std::array<std::pair<float, int>, bodyModeCount> spread {};
         int spreadCount = 0;
@@ -6359,24 +5695,12 @@ void AculeleEngine::buildBodyConfiguration(BodyConfiguration& configuration,
             const auto& mode = configuration.modes[static_cast<std::size_t>(index)];
             if (mode.poleImaginary == 0.0f)
                 continue;
-            const float hz = std::atan2(mode.poleImaginary, mode.poleReal) * rate / twoPi;
+            const float hz = math::Atan2(mode.poleImaginary, mode.poleReal) * rate / twoPi;
             if (hz * sixthOctave >= plateBandLowHz && hz < plateBandHighHz
                 && qOf(mode, hz) > spreadQ)
                 spread[static_cast<std::size_t>(spreadCount++)] = { hz, index };
         }
         std::sort(spread.begin(), spread.begin() + spreadCount);
-        // Each cluster's level factor: the band's mean power (its own
-        // modes, all four parts) over their mean power within a sixth of an
-        // octave either side of the mode, so the band follows its mean, not
-        // where the bank's few modes fall. The mean value of a plate's
-        // response is flat above its separate low modes (Elie et al. Fig. 5b
-        // measured the ukulele's mobility flat across 1-6 kHz), and a
-        // point-driven plate radiates a power independent of frequency below
-        // coincidence (Cremer, Heckl and Petersson, Structure-Borne Sound).
-        // The band's power, its modes' four parts summed on a 5 Hz grid
-        // over 1-4.4 kHz, from the modes `included` lists, in that order;
-        // and its mean within a sixth of an octave either side of hz,
-        // clamped at the band's edges (0 where that window is empty).
         constexpr double gridHz = 5.0;
         constexpr int gridPoints = static_cast<int>(
             (plateBandHighHz - plateBandLowHz) / gridHz);
@@ -6389,28 +5713,28 @@ void AculeleEngine::buildBodyConfiguration(BodyConfiguration& configuration,
             {
                 power[static_cast<std::size_t>(point)] = 0.0;
                 const double at = plateBandLowHz + gridHz * (point + 0.5);
-                const std::complex<double> inverseZ = std::polar(1.0,
-                    -2.0 * 3.14159265358979323846 * at / sampleRate);
-                std::array<std::complex<double>, 4> response {};
+                const math::Complex inverseZ = math::Polar(1.0,
+                    -2.0 * math::kPi * at / sampleRate);
+                std::array<math::Complex, 4> response {};
                 for (int item = 0; item < includedCount; ++item)
                 {
                     const auto& mode = configuration.modes[static_cast<std::size_t>(
                         included[static_cast<std::size_t>(item)])];
-                    const std::complex<double> pole(mode.poleReal, mode.poleImaginary);
-                    const std::complex<double> direct = 1.0 / (1.0 - pole * inverseZ);
-                    const std::complex<double> mirror = 1.0 / (1.0 - std::conj(pole) * inverseZ);
+                    const math::Complex pole(mode.poleReal, mode.poleImaginary);
+                    const math::Complex direct = 1.0 / (1.0 - pole * inverseZ);
+                    const math::Complex mirror = 1.0 / (1.0 - math::Conj(pole) * inverseZ);
                     const float parts[8] { mode.leftReal, mode.leftImaginary,
                         mode.rightReal, mode.rightImaginary, mode.leftMomentReal,
                         mode.leftMomentImaginary, mode.rightMomentReal,
                         mode.rightMomentImaginary };
                     for (std::size_t part = 0; part < 4; ++part)
                     {
-                        const std::complex<double> residue(parts[2 * part], parts[2 * part + 1]);
-                        response[part] += residue * direct + std::conj(residue) * mirror;
+                        const math::Complex residue(parts[2 * part], parts[2 * part + 1]);
+                        response[part] += residue * direct + math::Conj(residue) * mirror;
                     }
                 }
                 for (const auto& part : response)
-                    power[static_cast<std::size_t>(point)] += std::norm(part);
+                    power[static_cast<std::size_t>(point)] += math::Norm(part);
                 mean += power[static_cast<std::size_t>(point)] / gridPoints;
             }
             return mean;
@@ -6426,6 +5750,17 @@ void AculeleEngine::buildBodyConfiguration(BodyConfiguration& configuration,
                 local += power[static_cast<std::size_t>(point)];
             return local / std::max(1, last - first);
         };
+        // Each cluster's level factor: the band's mean power (its own modes, all
+        // four parts) over their mean power within a sixth of an octave either
+        // side of the mode, so the band follows its mean, not where the bank's
+        // few modes fall. The mean value of a plate's response is flat above
+        // its separate low modes (Elie et al. Fig. 5b measured the ukulele's
+        // mobility flat across 1-6 kHz), and a point-driven plate radiates a
+        // power independent of frequency below coincidence (Cremer, Heckl and
+        // Petersson, Structure-Borne Sound). The band's power, its modes' four
+        // parts summed on a 5 Hz grid over 1-4.4 kHz, from the modes `included`
+        // lists, in that order; and its mean within a sixth of an octave either
+        // side of hz, clamped at the band's edges (0 where that window is empty).
         std::array<float, bodyModeCount> cluster {};
         {
             for (int item = 0; item < spreadCount; ++item)
@@ -6458,28 +5793,28 @@ void AculeleEngine::buildBodyConfiguration(BodyConfiguration& configuration,
             const float low = hz / lowRatio;
             const float high = hz * highRatio;
             const int members = std::clamp(static_cast<int>(
-                std::lround(modesPerHz * (high - low))), 1, plateClusterLimit);
+                math::Lround(modesPerHz * (high - low))), 1, plateClusterLimit);
             if (bandEnd + members > bodyModeCount)
                 break;
             const float q = qOf(source, hz);
             std::array<float, plateClusterLimit> place {};
-            std::array<std::complex<float>, plateClusterLimit> weight {};
-            std::complex<float> mean {};
+            std::array<math::Complex, plateClusterLimit> weight {};
+            math::Complex mean {};
             for (int member = 0; member < members; ++member)
             {
                 place[static_cast<std::size_t>(member)] = random();
-                weight[static_cast<std::size_t>(member)] = std::polar(1.0f, twoPi * random());
+                weight[static_cast<std::size_t>(member)] = math::Polar(1.0, static_cast<double>(twoPi) * random());
                 mean += weight[static_cast<std::size_t>(member)];
             }
-            mean /= static_cast<float>(members);
-            float power = 0.0f;
+            mean /= static_cast<double>(members);
+            double power = 0.0;
             for (int member = 0; member < members; ++member)
-                power += std::norm(weight[static_cast<std::size_t>(member)] -= mean);
-            float coherent = 1.0f / static_cast<float>(members);
-            float scale = power > 0.0f ? std::sqrt((1.0f - coherent) / power) : 0.0f;
-            coherent *= std::sqrt(cluster[static_cast<std::size_t>(item)]);
-            scale *= std::sqrt(cluster[static_cast<std::size_t>(item)]);
-            const std::complex<float> parts[4] {
+                power += math::Norm(weight[static_cast<std::size_t>(member)] -= mean);
+            double coherent = 1.0 / static_cast<double>(members);
+            double scale = power > 0.0 ? math::Sqrt((1.0 - coherent) / power) : 0.0;
+            coherent *= math::Sqrt(static_cast<double>(cluster[static_cast<std::size_t>(item)]));
+            scale *= math::Sqrt(static_cast<double>(cluster[static_cast<std::size_t>(item)]));
+            const math::Complex parts[4] {
                 { source.leftReal, source.leftImaginary },
                 { source.rightReal, source.rightImaginary },
                 { source.leftMomentReal, source.leftMomentImaginary },
@@ -6489,24 +5824,25 @@ void AculeleEngine::buildBodyConfiguration(BodyConfiguration& configuration,
                 const auto index = static_cast<std::size_t>(member);
                 const float frequency = low + (high - low)
                     * (static_cast<float>(member) + place[index]) / static_cast<float>(members);
-                const std::complex<float> w = coherent + scale * weight[index];
+                const math::Complex w = coherent + scale * weight[index];
                 auto& mode = configuration.modes[static_cast<std::size_t>(bandEnd++)];
-                const std::complex<float> pole = std::polar(
-                    std::exp(-pi * frequency / (q * rate)), twoPi * frequency / rate);
-                mode.poleReal = pole.real();
-                mode.poleImaginary = pole.imag();
+                const math::Complex pole = math::Polar(
+                    math::Exp(-static_cast<double>(pi) * frequency / (q * rate)),
+                    static_cast<double>(twoPi) * frequency / rate);
+                mode.poleReal = static_cast<float>(pole.Real());
+                mode.poleImaginary = static_cast<float>(pole.Imag());
                 const auto left = w * parts[0];
                 const auto right = w * parts[1];
                 const auto leftMoment = w * parts[2];
                 const auto rightMoment = w * parts[3];
-                mode.leftReal = left.real();
-                mode.leftImaginary = left.imag();
-                mode.rightReal = right.real();
-                mode.rightImaginary = right.imag();
-                mode.leftMomentReal = leftMoment.real();
-                mode.leftMomentImaginary = leftMoment.imag();
-                mode.rightMomentReal = rightMoment.real();
-                mode.rightMomentImaginary = rightMoment.imag();
+                mode.leftReal = static_cast<float>(left.Real());
+                mode.leftImaginary = static_cast<float>(left.Imag());
+                mode.rightReal = static_cast<float>(right.Real());
+                mode.rightImaginary = static_cast<float>(right.Imag());
+                mode.leftMomentReal = static_cast<float>(leftMoment.Real());
+                mode.leftMomentImaginary = static_cast<float>(leftMoment.Imag());
+                mode.rightMomentReal = static_cast<float>(rightMoment.Real());
+                mode.rightMomentImaginary = static_cast<float>(rightMoment.Imag());
             }
             source.leftReal = source.leftImaginary = 0.0f;
             source.rightReal = source.rightImaginary = 0.0f;
@@ -6532,7 +5868,7 @@ void AculeleEngine::buildBodyConfiguration(BodyConfiguration& configuration,
                 const auto& mode = configuration.modes[static_cast<std::size_t>(index)];
                 if (mode.poleImaginary == 0.0f)
                     continue;
-                const float hz = std::atan2(mode.poleImaginary, mode.poleReal) * rate / twoPi;
+                const float hz = math::Atan2(mode.poleImaginary, mode.poleReal) * rate / twoPi;
                 if (hz >= plateBandLowHz && hz < plateBandHighHz)
                     included[static_cast<std::size_t>(includedCount++)] = index;
             }
@@ -6542,10 +5878,10 @@ void AculeleEngine::buildBodyConfiguration(BodyConfiguration& configuration,
             {
                 const auto& mode = configuration.modes[static_cast<std::size_t>(
                     included[static_cast<std::size_t>(item)])];
-                const float hz = std::atan2(mode.poleImaginary, mode.poleReal) * rate / twoPi;
+                const float hz = math::Atan2(mode.poleImaginary, mode.poleReal) * rate / twoPi;
                 const double local = localPower(hz);
                 gain[static_cast<std::size_t>(item)] = local > 0.0
-                    ? static_cast<float>(std::sqrt(mean / local)) : 1.0f;
+                    ? static_cast<float>(math::Sqrt(mean / local)) : 1.0f;
             }
             for (int item = 0; item < includedCount; ++item)
             {
@@ -6575,7 +5911,7 @@ void AculeleEngine::buildBodyConfiguration(BodyConfiguration& configuration,
         auto& mode = configuration.modes[static_cast<std::size_t>(index)];
         if (mode.poleImaginary == 0.0f)
             continue;
-        const float frequency = std::atan2(mode.poleImaginary, mode.poleReal)
+        const float frequency = math::Atan2(mode.poleImaginary, mode.poleReal)
             * static_cast<float>(sampleRate) / twoPi;
         const float gain = detail::microphoneTiltGain(frequency);
         for (auto* residue : { &mode.leftReal, &mode.leftImaginary,
@@ -6597,17 +5933,17 @@ void AculeleEngine::buildBodyConfiguration(BodyConfiguration& configuration,
     // input, no state. The 48 kHz bank needs none and has none.
     if (sampleRate != 48000.0 && bandEnd < bodyModeCount)
     {
-        std::array<std::complex<double>, 4> remainder {};
+        std::array<math::Complex, 4> remainder {};
         for (int index = 0; index < bandEnd; ++index)
         {
             auto& mode = configuration.modes[static_cast<std::size_t>(index)];
             const bool sounding = mode.poleImaginary != 0.0f;
-            std::complex<double> part { 1.0, 0.0 };
+            math::Complex part { 1.0, 0.0 };
             if (sounding)
             {
-                const std::complex<double> pole(mode.poleReal, mode.poleImaginary);
-                const auto hold = [] (double x) { return std::sin(x) / x; };
-                const double x = 0.5 * std::arg(pole);
+                const math::Complex pole(mode.poleReal, mode.poleImaginary);
+                const auto hold = [] (double x) { return math::Sin(x) / x; };
+                const double x = 0.5 * math::Arg(pole);
                 const double droop = hold(x * sampleRate / 48000.0) / hold(x);
                 part = (1.0 / droop - 1.0) / (1.0 - pole);
             }
@@ -6617,7 +5953,7 @@ void AculeleEngine::buildBodyConfiguration(BodyConfiguration& configuration,
                 &mode.rightMomentReal, &mode.rightMomentImaginary };
             for (std::size_t output = 0; output < remainder.size(); ++output)
             {
-                remainder[output] += part * std::complex<double>(
+                remainder[output] += part * math::Complex(
                     *residues[2 * output], *residues[2 * output + 1]);
                 // A static part's own slot falls silent: the term carries it.
                 if (!sounding)
@@ -6626,10 +5962,10 @@ void AculeleEngine::buildBodyConfiguration(BodyConfiguration& configuration,
         }
         auto& mode = configuration.modes[static_cast<std::size_t>(bandEnd++)];
         mode = {};
-        mode.leftReal = static_cast<float>(remainder[0].real());
-        mode.rightReal = static_cast<float>(remainder[1].real());
-        mode.leftMomentReal = static_cast<float>(remainder[2].real());
-        mode.rightMomentReal = static_cast<float>(remainder[3].real());
+        mode.leftReal = static_cast<float>(remainder[0].Real());
+        mode.rightReal = static_cast<float>(remainder[1].Real());
+        mode.leftMomentReal = static_cast<float>(remainder[2].Real());
+        mode.rightMomentReal = static_cast<float>(remainder[3].Real());
         configuration.count = bandEnd;
     }
     // The mid-band pair is a physical frequency, but under 44.1 kHz the
@@ -6656,21 +5992,23 @@ double AculeleEngine::summedMicrophoneMagnitude(const BodyConfiguration& configu
     // Each mode is 2 Re[R / (1 - p z^-1)] on a real input (BodyBank::render),
     // summed over the force residues of both microphones.
     const double omega = twoPi * hz / sampleRate;
-    const std::complex<double> inverseZ(std::cos(omega), -std::sin(omega));
-    std::complex<double> left, right;
+    double s = 0.0, c = 1.0;
+    math::SinCos(omega, s, c);
+    const math::Complex inverseZ(c, -s);
+    math::Complex left, right;
     for (int index = 0; index < configuration.count; ++index)
     {
         const auto& mode = configuration.modes[static_cast<std::size_t>(index)];
         // A silent mode's residues are zero; the static term's pole is.
-        const std::complex<double> pole(mode.poleReal, mode.poleImaginary);
+        const math::Complex pole(mode.poleReal, mode.poleImaginary);
         const auto direct = 1.0 / (1.0 - pole * inverseZ);
-        const auto mirror = 1.0 / (1.0 - std::conj(pole) * inverseZ);
-        const std::complex<double> residueLeft(mode.leftReal, mode.leftImaginary);
-        const std::complex<double> residueRight(mode.rightReal, mode.rightImaginary);
-        left += residueLeft * direct + std::conj(residueLeft) * mirror;
-        right += residueRight * direct + std::conj(residueRight) * mirror;
+        const auto mirror = 1.0 / (1.0 - math::Conj(pole) * inverseZ);
+        const math::Complex residueLeft(mode.leftReal, mode.leftImaginary);
+        const math::Complex residueRight(mode.rightReal, mode.rightImaginary);
+        left += residueLeft * direct + math::Conj(residueLeft) * mirror;
+        right += residueRight * direct + math::Conj(residueRight) * mirror;
     }
-    return 0.5 * std::abs(left + right);
+    return 0.5 * math::Abs(left + right);
 }
 
 void AculeleEngine::locateMidBand(BodyConfiguration& configuration, double sampleRate) noexcept
@@ -6680,7 +6018,7 @@ void AculeleEngine::locateMidBand(BodyConfiguration& configuration, double sampl
     // A 1/96-octave walk: the hole is the band's deepest point, the peak
     // the highest point within a fourth below it (MicrophoneBalanceData.h).
     constexpr double stepsPerOctave = 96.0;
-    const double step = std::pow(2.0, 1.0 / stepsPerOctave);
+    const double step = math::Exp2(1.0 / stepsPerOctave);
     double holeHz = 0.0, holeMagnitude = std::numeric_limits<double>::infinity();
     for (double hz = detail::originalMidHoleLowerHz; hz <= detail::originalMidHoleUpperHz; hz *= step)
     {
@@ -6710,7 +6048,7 @@ void AculeleEngine::locateMidBand(BodyConfiguration& configuration, double sampl
         }
         first = false;
     }
-    const double depthDb = 20.0 * std::log10(peakMagnitude / std::max(holeMagnitude, 1.0e-30));
+    const double depthDb = 20.0 * math::Log10(peakMagnitude / std::max(holeMagnitude, 1.0e-30));
     if (!(peakHz > 0.0) || !(depthDb >= detail::originalMidHoleMinimumDepthDb))
         return;
     configuration.midPeakHz = static_cast<float>(peakHz);
@@ -6753,7 +6091,7 @@ void AculeleEngine::configureBridge(bool keepModalState) noexcept
         // rate (prewarped at the host rate its plateau moved +0.2-0.5 dB at
         // 96 kHz, 5-7% faster decay above 1 kHz).
         const double prewarpRate = plateFloor ? 48000.0 : rateD;
-        const double naturalOmega = 2.0 * prewarpRate * std::tan(
+        const double naturalOmega = 2.0 * prewarpRate * math::Tan(
             static_cast<double>(pi) * frequency / prewarpRate);
         const auto prototype = sharedPole ? radiationMobilityPrototype(frequency, q, rate)
             : MobilityPrototype { naturalOmega, naturalOmega / (2.0 * q) };
@@ -6900,12 +6238,12 @@ float AculeleEngine::bridgePhaseDelay(const PortMobility& port, float frequency,
     // This is the folded full-round-trip multiplier -b/a.  Its phase is the
     // phase the measured body motion contributes; the speaking-string delay
     // is shortened by exactly that amount when tuned.
-    const std::complex<float> selfReflection
-        = (characteristicAdmittance - port.normal)
-        / (characteristicAdmittance + port.normal);
+    const math::Complex selfReflection
+        = (static_cast<double>(characteristicAdmittance) - port.normal)
+        / (static_cast<double>(characteristicAdmittance) + port.normal);
     const float digitalOmega = twoPi * frequency
         / static_cast<float>(sampleRate_);
-    return -std::arg(selfReflection) / digitalOmega;
+    return static_cast<float>(-math::Arg(selfReflection) / digitalOmega);
 }
 
 const AculeleEngine::BridgeMobilityTable&
@@ -6924,11 +6262,11 @@ AculeleEngine::bridgeMobilityTable() const noexcept
     const auto wood = woodFactorsFor(configuredBridgeMaterial_);
     const auto plate = plateConductanceMode(physicalCalibration_, wood.conductance);
     const std::array<std::uint32_t, 13> key {
-        exact::bits(rate), exact::bits(bridgeShapeA0_), exact::bits(bridgeShapeT1_),
-        exact::bits(bridgeShapePlate_), exact::bits(bridgeShapeT1UpperHz_),
-        exact::bits(scale), exact::bits(plate.frequency), exact::bits(plate.q),
-        exact::bits(plate.weight),
-        exact::bits(wood.frequency), exact::bits(wood.q),
+        math::BitsOf(rate), math::BitsOf(bridgeShapeA0_), math::BitsOf(bridgeShapeT1_),
+        math::BitsOf(bridgeShapePlate_), math::BitsOf(bridgeShapeT1UpperHz_),
+        math::BitsOf(scale), math::BitsOf(plate.frequency), math::BitsOf(plate.q),
+        math::BitsOf(plate.weight),
+        math::BitsOf(wood.frequency), math::BitsOf(wood.q),
         // The joint-pole body's own Shape morph (visitSteelBlendBridge).
         static_cast<std::uint32_t>(configuredBridgeShape_),
         // Species now also controls modal participation and mass, which
@@ -6949,8 +6287,8 @@ AculeleEngine::bridgeMobilityTable() const noexcept
         if (measured.frequency >= (sharedPole ? 0.46f : 0.45f) * rate)
             return;
         auto& mode = table.modes[static_cast<std::size_t>(table.count++)];
-        mode.omega = bilinear * std::tan(
-            pi * measured.frequency / rate);
+        mode.omega = bilinear * static_cast<float>(math::Tan(
+            pi * measured.frequency / rate));
         mode.damping = mode.omega / (2.0f * measured.q);
         if (sharedPole)
         {
@@ -6980,7 +6318,7 @@ AculeleEngine::bridgeMobilityTable() const noexcept
     if (table.plate)
     {
         // The floor's 48 kHz prototype, as configureBridge builds it.
-        table.plateOmega = 96000.0f * std::tan(pi * plate.frequency / 48000.0f);
+        table.plateOmega = 96000.0f * static_cast<float>(math::Tan(pi * plate.frequency / 48000.0f));
         table.plateDamping = table.plateOmega / (2.0f * plate.q);
         // Its heave and rocking residues, at steel level as configureBridge
         // builds them.
@@ -7002,36 +6340,36 @@ AculeleEngine::PortMobility AculeleEngine::bridgePortMobility(
     const float rate = static_cast<float>(sampleRate_);
     const float bilinear = 2.0f * rate;
     const float digitalOmega = twoPi * frequency / rate;
-    const std::complex<float> s(
-        0.0f, bilinear * std::tan(0.5f * digitalOmega));
+    const math::Complex s(
+        0.0, static_cast<double>(bilinear) * math::Tan(0.5 * static_cast<double>(digitalOmega)));
     // Each string ends at its own point on the saddle, so it is its own
     // combination of the heaving and rocking banks that folds into its tuned
     // delay, not one shared driving point.
     const float arm = saddleLeverArm(stringIndex);
-    std::complex<float> mobilityHeave {};
-    std::complex<float> mobilityCross {};
-    std::complex<float> mobilityRock {};
+    math::Complex mobilityHeave {};
+    math::Complex mobilityCross {};
+    math::Complex mobilityRock {};
     const auto& table = bridgeMobilityTable();
     // Both are the same numbers for every mode.
-    const std::complex<float> scaledS = table.scale * s;
-    const std::complex<float> sSquared = s * s;
+    const math::Complex scaledS = static_cast<double>(table.scale) * s;
+    const math::Complex sSquared = s * s;
     for (int index = 0; index < table.ordered; ++index)
     {
         const auto& mode = table.modes[static_cast<std::size_t>(index)];
-        const float omega = mode.omega;
-        const float damping = mode.damping;
-        const std::complex<float> shape = exact::divide(scaledS,
-            sSquared + 2.0f * damping * s + omega * omega);
-        mobilityHeave += mode.heave * shape;
-        mobilityCross += mode.cross * shape;
-        mobilityRock += mode.rock * shape;
+        const double omega = mode.omega;
+        const double damping = mode.damping;
+        const math::Complex shape = scaledS
+            / (sSquared + 2.0 * damping * s + omega * omega);
+        mobilityHeave += static_cast<double>(mode.heave) * shape;
+        mobilityCross += static_cast<double>(mode.cross) * shape;
+        mobilityRock += static_cast<double>(mode.rock) * shape;
     }
     if (table.ordered < table.count)
     {
         // The same section at s = jw in real arithmetic: j k / (a + j b) with
         // k = scale w, a = omega^2 - w^2 and b = 2 damping w is
         // k (b + j a) / (a^2 + b^2), one real division per mode.
-        const float w = s.imag();
+        const float w = static_cast<float>(s.Imag());
         const float k = table.scale * w;
         float heaveRe = 0.0f, heaveIm = 0.0f, crossRe = 0.0f, crossIm = 0.0f;
         float rockRe = 0.0f, rockIm = 0.0f;
@@ -7085,19 +6423,19 @@ AculeleEngine::PortMobility AculeleEngine::bridgePortMobility(
             rockRe += mode.rock * re;
             rockIm += mode.rock * im;
         }
-        mobilityHeave += std::complex<float>(heaveRe, heaveIm);
-        mobilityCross += std::complex<float>(crossRe, crossIm);
-        mobilityRock += std::complex<float>(rockRe, rockIm);
+        mobilityHeave += math::Complex(heaveRe, heaveIm);
+        mobilityCross += math::Complex(crossRe, crossIm);
+        mobilityRock += math::Complex(rockRe, rockIm);
     }
 
     if (table.plate)
     {
-        const float omega = table.plateOmega;
-        const float damping = table.plateDamping;
-        const std::complex<float> shape = exact::divide(s,
-            sSquared + 2.0f * damping * s + omega * omega);
-        mobilityHeave += table.plateWeight * shape;
-        mobilityRock += table.plateRock * shape;
+        const double omega = table.plateOmega;
+        const double damping = table.plateDamping;
+        const math::Complex shape = s
+            / (sSquared + 2.0 * damping * s + omega * omega);
+        mobilityHeave += static_cast<double>(table.plateWeight) * shape;
+        mobilityRock += static_cast<double>(table.plateRock) * shape;
     }
 
     // The string ends on the measured bridge, read at its own point on the
@@ -7113,8 +6451,8 @@ AculeleEngine::PortMobility AculeleEngine::bridgePortMobility(
     // where the body is mass-like, it resonated with the body, so the
     // strings' conductance peaked 2-3 semitones above A0 and 3-5 above T1 at
     // 6 to 34 times the bridge's own (Docs/research/saddle-termination-2026-10-10.md).
-    result.normal = mobilityHeave + 2.0f * arm * mobilityCross
-                  + arm * arm * mobilityRock;
+    result.normal = mobilityHeave + 2.0 * arm * mobilityCross
+                  + static_cast<double>(arm) * arm * mobilityRock;
     // The parallel polarisation's port is (h/a) times the rocking
     // (saddleHeightRatio): its own mobility and its transfer mobility to
     // this string's normal port. Both are zero where neither a measured mode
@@ -7122,8 +6460,8 @@ AculeleEngine::PortMobility AculeleEngine::bridgePortMobility(
     const float eta = saddleHeightRatio();
     if (eta != 0.0f)
     {
-        result.transfer = -eta * (mobilityCross + arm * mobilityRock);
-        result.parallel = eta * eta * mobilityRock;
+        result.transfer = -static_cast<double>(eta) * (mobilityCross + static_cast<double>(arm) * mobilityRock);
+        result.parallel = static_cast<double>(eta) * eta * mobilityRock;
     }
     result.valid = true;
     return result;
@@ -7143,8 +6481,8 @@ AculeleEngine::DispersionSolve AculeleEngine::solvedDispersion(
     const bool continues = previous != nullptr && previous->valid
         && std::equal(arguments.begin() + 2, arguments.begin() + 7,
                       previous->arguments.begin() + 2)
-        && std::abs(arguments[1] / previous->arguments[1] - 1.0) <= 0.01
-        && std::abs(arguments[0] / previous->arguments[0] - 1.0) <= 0.02;
+        && math::Abs(arguments[1] / previous->arguments[1] - 1.0) <= 0.01
+        && math::Abs(arguments[0] / previous->arguments[0] - 1.0) <= 0.02;
     DispersionCalibration start;
     if (continues)
     {
@@ -7235,7 +6573,7 @@ bool AculeleEngine::preparedDispersionArguments(
         return false;
     const int openMidi = voices_[static_cast<std::size_t>(stringIndex)].openMidi;
     const float scaleLength = scaleLengthFor(parameters_.shape);
-    const float soundingLength = scaleLength * std::exp2(-static_cast<float>(fret) / 12.0f);
+    const float soundingLength = scaleLength * math::Exp2(-static_cast<float>(fret) / 12.0f);
     const float unbentFrequency = midiFrequency(openMidi + fret) * masterTuneRatio_;
     const float lossDesignFrequency = clamp(unbentFrequency,
         static_cast<float>(sampleRate_) / (activeDelaySamples() - 3.0f),
@@ -7245,21 +6583,21 @@ bool AculeleEngine::preparedDispersionArguments(
     const auto loss = ukuleleStringLoss(parameters_, stringIndex, tension,
                                         soundingLength, lossDesignFrequency);
     const float inharmonicity = loss.inharmonicity;
-    const float cutoff = 12500.0f * std::exp(-0.9f * parameters_.stringAge)
+    const float cutoff = 12500.0f * math::Exp(-0.9f * parameters_.stringAge)
         * physicalCalibration_.highLossCutoffScale;
-    const float lowpassCoefficient = std::exp(
+    const float lowpassCoefficient = math::Exp(
         -twoPi * clamp(cutoff, 1200.0f, 0.44f * 48000.0f) * (1.0f / 48000.0f));
     const float highestFitFrequency = std::min(
         tunedMidiFrequency(openMidi + fretCount + 12),
         static_cast<float>(0.42 * sampleRate_
-            / stretchedPartial(3.0, inharmonicity)));
+            / filters::StretchedPartial(3.0, inharmonicity)));
     const float dispersionFitFrequency = std::min(lossDesignFrequency,
                                                    highestFitFrequency);
     const double rate = reference ? 48000.0 : sampleRate_;
-    const auto bending = bendingLossSection(static_cast<double>(loss.bendingFactor),
+    const auto bending = filters::DesignBendingLoss(static_cast<double>(loss.bendingFactor),
         static_cast<double>(inharmonicity),
         static_cast<double>(dispersionFitFrequency), rate);
-    const auto constant = constantLossSection(static_cast<double>(loss.constantLoss),
+    const auto constant = filters::DesignConstantLoss(static_cast<double>(loss.constantLoss),
         static_cast<double>(inharmonicity),
         static_cast<double>(dispersionFitFrequency), rate);
     arguments = {
@@ -7393,9 +6731,9 @@ AculeleEngine::restingStringModels() noexcept
         && restingStringMasterTune_ == masterTuneSemitones_)
         return restingStringModels_;
     const float age = parameters_.stringAge;
-    const float cutoff = 12500.0f * std::exp(-0.9f * age)
+    const float cutoff = 12500.0f * math::Exp(-0.9f * age)
         * physicalCalibration_.highLossCutoffScale;
-    const float highCoefficient = std::exp(-twoPi
+    const float highCoefficient = math::Exp(-twoPi
         * clamp(cutoff, 1200.0f, 0.44f * 48000.0f) * (1.0f / 48000.0f));
     const float scaleLength = scaleLengthFor(parameters_.shape);
     for (int string = 0; string < stringCount; ++string)
@@ -7412,8 +6750,8 @@ AculeleEngine::restingStringModels() noexcept
         const float inharmonicity = loss.inharmonicity;
         const float constantLoss = loss.constantLoss;
         const float bendingFactor = loss.bendingFactor;
-        const auto bending = bendingLossSection(bendingFactor, inharmonicity, frequency, sampleRate_);
-        const auto constant = constantLossSection(constantLoss, inharmonicity, frequency, sampleRate_);
+        const auto bending = filters::DesignBendingLoss(bendingFactor, inharmonicity, frequency, sampleRate_);
+        const auto constant = filters::DesignConstantLoss(constantLoss, inharmonicity, frequency, sampleRate_);
         model.bendingGain = static_cast<float>(bending.gain);
         model.bendingA1 = static_cast<float>(bending.a1);
         model.bendingA2 = static_cast<float>(bending.a2);
@@ -7433,7 +6771,7 @@ AculeleEngine::restingStringModels() noexcept
         const float omega = twoPi * frequency * inverseSampleRate_;
         for (std::size_t section = 0; section < dispersionSectionCount; ++section)
         {
-            secondOrderAllpassCoefficients(static_cast<double>(omega), decay[section], pole[section],
+            filters::SecondOrderAllpassCoefficients(static_cast<double>(omega), decay[section], pole[section],
                 dispersion.a1[section], dispersion.a2[section]);
             model.dispersion[2 * section] = static_cast<float>(dispersion.a1[section]);
             model.dispersion[2 * section + 1] = static_cast<float>(dispersion.a2[section]);
@@ -7448,7 +6786,7 @@ AculeleEngine::restingStringModels() noexcept
             3.0f, static_cast<float>(activeDelaySamples() - 3));
         model.impedance = stringImpedance(parameters_, string, notes[index]) * masterTuneRatio_;
         const float fundamentalT60 = loss.fundamentalT60;
-        const float desiredGain = std::pow(0.001f, 1.0f / std::max(fundamentalT60 * frequency, 1.0f));
+        const float desiredGain = static_cast<float>(math::Pow(0.001, 1.0 / std::max(fundamentalT60 * frequency, 1.0f)));
         const float lossOmega = static_cast<float>(referenceLossOmega(omega, sampleRate_));
         const float filterGain = magnitudeForOnePoleMix(highCoefficient, model.highMix, lossOmega)
             * static_cast<float>(bendingLossMagnitude(model.bendingGain, model.bendingA1, model.bendingA2, omega)
@@ -7479,9 +6817,9 @@ float AculeleEngine::coupledPolarisationDetune(
     Voice& voice, int stringIndex, float impedance, float bentImpedance,
     float frequency, float normalGain, float parallelGain) noexcept
 {
-    const std::array<std::uint32_t, 7> key { static_cast<std::uint32_t>(stringIndex), exact::bits(frequency), exact::bits(impedance),
-        exact::bits(bentImpedance), exact::bits(normalGain), exact::bits(parallelGain),
-        exact::bits(static_cast<float>(sampleRate_)) };
+    const std::array<std::uint32_t, 7> key { static_cast<std::uint32_t>(stringIndex), math::BitsOf(frequency), math::BitsOf(impedance),
+        math::BitsOf(bentImpedance), math::BitsOf(normalGain), math::BitsOf(parallelGain),
+        math::BitsOf(static_cast<float>(sampleRate_)) };
     // The tuning is the whole ukulele's, with every idle string on its
     // bridge: the sympathetic switch takes their sound out of the mix, not
     // the string out of tune (as Acustra 1.9.26 found its own switch did).
@@ -7496,9 +6834,9 @@ float AculeleEngine::coupledPolarisationDetune(
         return result;
     };
     const auto port = bridgePortMobility(frequency, stringIndex);
-    if (!port.valid || port.transfer == std::complex<float>{})
+    if (!port.valid || port.transfer == math::Complex{})
         return finish(0.0f);
-    using Complex = std::complex<double>;
+    using Complex = math::Complex;
     // The junction reads the string's port at its bent impedance; the normal
     // loop's own compensation (bridgePhaseDelay) was taken at the unbent one.
     const double admittance = 1.0 / static_cast<double>(bentImpedance);
@@ -7506,11 +6844,11 @@ float AculeleEngine::coupledPolarisationDetune(
     const auto loadOtherStrings = [&](const PortMobility& source) {
         PortMobility effective = source;
         const double eta = saddleHeightRatio(), arm = saddleLeverArm(stringIndex);
-        const Complex y11 = Complex(source.parallel) / (eta * eta);
-        const Complex y01 = -Complex(source.transfer) / eta - arm * y11;
-        const Complex y00 = Complex(source.normal) - 2.0 * arm * y01 - arm * arm * y11;
+        const Complex y11 = source.parallel / (eta * eta);
+        const Complex y01 = -source.transfer / eta - arm * y11;
+        const Complex y00 = source.normal - 2.0 * arm * y01 - arm * arm * y11;
         const double omega = 2.0 * piDouble * frequency / sampleRate_;
-        const Complex z = std::polar(1.0, -omega), zz = z * z;
+        const Complex z = math::Polar(1.0, -omega), zz = z * z;
         Complex g00 {}, g01 {}, g11 {};
         const auto& references = restingStringModels();
         for (int other = 0; other < stringCount; ++other) {
@@ -7520,27 +6858,27 @@ float AculeleEngine::coupledPolarisationDetune(
             // Both resting planes share the same immutable loop model.
             // Compute that transfer once, then retain the original normal
             // followed by parallel addition order in the junction load.
-            const int anchor = delayAnchor(model.delay);
-            double a1, a2; thiranCoefficients(model.delay - anchor, a1, a2);
+            const int anchor = filters::Thiran2DelayAnchor(model.delay);
+            double a1, a2; filters::Thiran2Coefficients(model.delay - anchor, a1, a2);
             const auto ap = [&](double first, double second) {
-                return exact::divide(second + first * z + zz, 1.0 + first * z + second * zz);
+                return (second + first * z + zz) / (1.0 + first * z + second * zz);
             };
-            Complex feedback = std::polar(double(model.loopGain), -omega * anchor) * ap(a1, a2);
+            Complex feedback = math::Polar(double(model.loopGain), -omega * anchor) * ap(a1, a2);
             feedback *= ap(model.dispersion[0], model.dispersion[1]);
             if (model.secondDispersion) feedback *= ap(model.dispersion[2], model.dispersion[3]);
             if (model.thirdDispersion) feedback *= ap(model.dispersion[4], model.dispersion[5]);
             const double pole = model.highFilter.remapped ? model.highFilter.ratePole : model.highCoefficient;
             const double delayed = model.highFilter.remapped ? model.highFilter.delayedInputGain : 0.0;
-            feedback *= 1.0 - double(model.highMix) + exact::divide(double(model.highMix)
-                * ((1.0 - pole - delayed) + delayed * z), 1.0 - pole * z);
-            feedback *= 1.0 - exact::divide((1.0 - z)
-                * (double(1.0f - model.bendingGain) - double(model.bendingA2) * z),
-                1.0 + double(model.bendingA1) * z + double(model.bendingA2) * zz);
-            feedback *= 1.0 - exact::divide((1.0 - z)
-                * (double(1.0f - model.constantGain) + double(model.constantN2 - model.constantA2) * z),
-                1.0 + double(model.constantA1) * z + double(model.constantA2) * zz);
-            if (exact::magnitude(1.0 - feedback) < 1.0e-9) continue;
-            const Complex load = exact::divide(otherImpedance * (1.0 + feedback), 1.0 - feedback);
+            feedback *= 1.0 - double(model.highMix) + (double(model.highMix)
+                * ((1.0 - pole - delayed) + delayed * z)) / (1.0 - pole * z);
+            feedback *= 1.0 - ((1.0 - z)
+                * (double(1.0f - model.bendingGain) - double(model.bendingA2) * z))
+                / (1.0 + double(model.bendingA1) * z + double(model.bendingA2) * zz);
+            feedback *= 1.0 - ((1.0 - z)
+                * (double(1.0f - model.constantGain) + double(model.constantN2 - model.constantA2) * z))
+                / (1.0 + double(model.constantA1) * z + double(model.constantA2) * zz);
+            if (math::Abs(1.0 - feedback) < 1.0e-9) continue;
+            const Complex load = (otherImpedance * (1.0 + feedback)) / (1.0 - feedback);
             const double u = saddleLeverArm(other);
             g00 += load;
             g01 += load * u;
@@ -7552,10 +6890,10 @@ float AculeleEngine::coupledPolarisationDetune(
         const Complex c = y01 * g00 + y11 * g01;
         const Complex d = 1.0 + y01 * g01 + y11 * g11;
         const Complex determinant = a * d - b * c;
-        if (exact::magnitude(determinant) < 1.0e-10) return effective;
-        const Complex h = exact::divide(d * y00 - b * y01, determinant);
-        const Complex cross = exact::divide(d * y01 - b * y11, determinant);
-        const Complex rock = exact::divide(a * y11 - c * y01, determinant);
+        if (math::Abs(determinant) < 1.0e-10) return effective;
+        const Complex h = (d * y00 - b * y01) / determinant;
+        const Complex cross = (d * y01 - b * y11) / determinant;
+        const Complex rock = (a * y11 - c * y01) / determinant;
         effective.normal = h + 2.0 * arm * cross + arm * arm * rock;
         effective.transfer = -eta * (cross + arm * rock);
         effective.parallel = eta * eta * rock;
@@ -7567,7 +6905,7 @@ float AculeleEngine::coupledPolarisationDetune(
     const Complex parallel = loaded.parallel;
     const Complex b00 = admittance + normal;
     const Complex b11 = admittance + parallel;
-    const Complex inverseDeterminant = exact::divide(Complex(1.0), b00 * b11 - transfer * transfer);
+    const Complex inverseDeterminant = Complex(1.0) / (b00 * b11 - transfer * transfer);
     // R = (Y0 I - Y)(Y0 I + Y)^-1 with Y symmetric.
     const Complex c00 = admittance - normal;
     const Complex c11 = admittance - parallel;
@@ -7577,19 +6915,19 @@ float AculeleEngine::coupledPolarisationDetune(
     const Complex r11 = (transfer * transfer + c11 * b00) * inverseDeterminant;
     // The parallel plane's phase follows the same bounded correction share
     // used when its delay is configured below.
-    const double ownPhase = std::arg(exact::divide(unbentAdmittance - Complex(port.normal),
-                                             unbentAdmittance + Complex(port.normal)));
+    const double ownPhase = math::Arg((unbentAdmittance - port.normal)
+                                    / (unbentAdmittance + port.normal));
     // The normal plane's 2-cent split (normalPlaneDelayRatio) is in its loop,
     // so the coupled pair is solved with that phase offset in it.
-    const Complex gainNormal = std::polar(static_cast<double>(normalGain),
+    const Complex gainNormal = math::Polar(static_cast<double>(normalGain),
         -ownPhase + 2.0 * piDouble * (1.0 - static_cast<double>(normalPlaneDelayRatio)));
-    const Complex gainParallel = std::polar(static_cast<double>(parallelGain), -ownPhase);
+    const Complex gainParallel = math::Polar(static_cast<double>(parallelGain), -ownPhase);
     const Complex a00 = gainNormal * r00;
     const Complex a01 = gainNormal * r01;
     const Complex a10 = gainParallel * r10;
     const Complex a11 = gainParallel * r11;
     const Complex halfTrace = 0.5 * (a00 + a11);
-    const Complex root = exact::complexSqrt(halfTrace * halfTrace - (a00 * a11 - a01 * a10));
+    const Complex root = math::Sqrt(halfTrace * halfTrace - (a00 * a11 - a01 * a10));
     constexpr double onsetSeconds = 3.0;
     const double onsetPeriods = onsetSeconds * static_cast<double>(frequency);
     std::array<double, 2> logWeight { -1.0e300, -1.0e300 }, phase {};
@@ -7600,20 +6938,20 @@ float AculeleEngine::coupledPolarisationDetune(
         const auto eigenvalue = eigenvalues[mode];
         // Use the larger of two equivalent eigenvectors. The first loses its
         // normal component by cancellation on a weakly coupled normal branch.
-        const double firstNormal = std::norm(a01), firstParallel = std::norm(eigenvalue - a00);
-        const double secondNormal = std::norm(eigenvalue - a11), secondParallel = std::norm(a10);
+        const double firstNormal = math::Norm(a01), firstParallel = math::Norm(eigenvalue - a00);
+        const double secondNormal = math::Norm(eigenvalue - a11), secondParallel = math::Norm(a10);
         const bool alternate = secondNormal + secondParallel > firstNormal + firstParallel;
         const double normalPart = alternate ? secondNormal : firstNormal;
         const double parallelPart = alternate ? secondParallel : firstParallel;
         const double total = normalPart + parallelPart;
-        const double power = std::norm(eigenvalue);
+        const double power = math::Norm(eigenvalue);
         if (!(total > 0.0 && normalPart > 0.0 && power > 0.0)
-            || !exact::isfinite(power) || !exact::isfinite(total))
+            || !math::IsFinite(power) || !math::IsFinite(total))
             continue;
         const double share = normalPart / total;
-        phase[mode] = std::arg(eigenvalue);
-        logWeight[mode] = std::log(share) + onsetPeriods * std::log(power)
-            - std::log(std::max(1.0 - power, 1.0e-6));
+        phase[mode] = math::Arg(eigenvalue);
+        logWeight[mode] = math::Log(share) + onsetPeriods * math::Log(power)
+            - math::Log(std::max(1.0 - power, 1.0e-6));
         highestWeight = std::max(highestWeight, logWeight[mode]);
     }
     if (!(highestWeight > -1.0e300))
@@ -7621,12 +6959,12 @@ float AculeleEngine::coupledPolarisationDetune(
     double weighted = 0.0, weights = 0.0;
     for (std::size_t mode = 0; mode < eigenvalues.size(); ++mode)
     {
-        const double weight = std::exp(logWeight[mode] - highestWeight);
+        const double weight = math::Exp(logWeight[mode] - highestWeight);
         weighted += weight * phase[mode];
         weights += weight;
     }
     const double detune = weighted / (weights * 2.0 * piDouble);
-    return finish(exact::isfinite(detune)
+    return finish(math::IsFinite(detune)
         ? static_cast<float>(std::clamp(detune, -0.02, 0.02)) : 0.0f);
 
 }
@@ -7690,12 +7028,12 @@ void AculeleEngine::configureVoice(Voice& voice, int stringIndex,
         // position. Member tension bends leave this distance unchanged. Keep
         // the same finite-string bounds as the geometry calculation below;
         // the wheel at zero does no additional geometry work.
-        const float fretLength = scaleLength * std::exp2(-static_cast<float>(fret) / 12.0f);
+        const float fretLength = scaleLength * math::Exp2(-static_cast<float>(fret) / 12.0f);
         const float fretFrequency = midiFrequency(stoppedMidi);
         const float slideInterval = clamp(performedBend - memberBendSemitones,
                                            -192.0f, 192.0f);
         const float slideFrequency = clamp(fretFrequency
-            * std::exp2(slideInterval / 12.0f),
+            * math::Exp2(slideInterval / 12.0f),
             static_cast<float>(sampleRate_) / (activeDelaySamples() - 3.0f) / masterTuneRatio_,
             0.24f * static_cast<float>(sampleRate_) / masterTuneRatio_);
         const float length = slideInterval == 0.0f ? fretLength
@@ -7706,14 +7044,14 @@ void AculeleEngine::configureVoice(Voice& voice, int stringIndex,
                                                     voice.openMidi);
     const PitchGeometryKey pitchKey {
         voiceConfigurationGeneration_, stoppedMidi, voice.openMidi, stringIndex,
-        exact::bits(static_cast<float>(sampleRate_)), exact::bits(performedBend),
-        exact::bits(memberBendSemitones), exact::bits(vibratoInterval),
-        exact::bits(voice.attackPitchCents), exact::bits(voice.noteDetuneCents),
-        exact::bits(masterTuneSemitones_) };
+        math::BitsOf(static_cast<float>(sampleRate_)), math::BitsOf(performedBend),
+        math::BitsOf(memberBendSemitones), math::BitsOf(vibratoInterval),
+        math::BitsOf(voice.attackPitchCents), math::BitsOf(voice.noteDetuneCents),
+        math::BitsOf(masterTuneSemitones_) };
     auto& geometry = voice.pitchGeometry;
     if (!geometry.valid || !(pitchKey == geometry.key))
     {
-        const float fretLength = scaleLength * std::exp2(-static_cast<float>(fret) / 12.0f);
+        const float fretLength = scaleLength * math::Exp2(-static_cast<float>(fret) / 12.0f);
         const float fretFrequency = midiFrequency(stoppedMidi);
         const float unbentFrequency = fretFrequency * masterTuneRatio_;
         // The bounded Kirchhoff-Carrier surrogate follows the waveguide's inferred
@@ -7732,7 +7070,7 @@ void AculeleEngine::configureVoice(Voice& voice, int stringIndex,
         // spuriously start its roughness source. Only an actual delay-band
         // limit can constrain the requested length through reference tuning.
         const float slideFrequency = clamp(fretFrequency
-            * std::exp2(slideInterval / 12.0f),
+            * math::Exp2(slideInterval / 12.0f),
             static_cast<float>(sampleRate_) / (activeDelaySamples() - 3.0f) / masterTuneRatio_,
             0.24f * static_cast<float>(sampleRate_) / masterTuneRatio_);
         const float soundingLength = slideInterval == 0.0f ? fretLength
@@ -7742,7 +7080,7 @@ void AculeleEngine::configureVoice(Voice& voice, int stringIndex,
         // its nearest supported target rather than extrapolating the fit.
         const float speakingFret = slideInterval == 0.0f ? static_cast<float>(fret)
             : clamp(static_cast<float>(fret)
-                + 12.0f * std::log2(slideFrequency / fretFrequency),
+                + 12.0f * math::Log2(slideFrequency / fretFrequency),
                 0.0f, static_cast<float>(fretCount));
         // The wheel's vibrato is the fretting hand modulating the string's
         // tension at a fixed length (see vibratoSemitones), and a tension
@@ -7759,7 +7097,7 @@ void AculeleEngine::configureVoice(Voice& voice, int stringIndex,
         // interval, then bound the physical frequency at the existing delay-line
         // limits so hostile wheels remain finite.
         const float frequency = clamp(
-            unbentFrequency * std::exp2(performedSemitones / 12.0f),
+            unbentFrequency * math::Exp2(performedSemitones / 12.0f),
             static_cast<float>(sampleRate_) / (activeDelaySamples() - 3.0f),
             0.24f * static_cast<float>(sampleRate_));
         const float contactPeriodSamples = static_cast<float>(sampleRate_) / frequency;
@@ -7777,7 +7115,7 @@ void AculeleEngine::configureVoice(Voice& voice, int stringIndex,
         // where two sections already miss partials by 10-30 cents, the
         // centre design misses H5-H12 by up to 38 cents more at the trough
         // (the nylon concert's C string at the 14th fret).
-        const float lossDesignFrequency = clamp(unbentFrequency * std::exp2(
+        const float lossDesignFrequency = clamp(unbentFrequency * math::Exp2(
             (clamp(performedBend, -192.0f, 192.0f)
                 + 0.01f * voice.noteDetuneCents) / 12.0f),
             static_cast<float>(sampleRate_) / (activeDelaySamples() - 3.0f),
@@ -7807,13 +7145,13 @@ void AculeleEngine::configureVoice(Voice& voice, int stringIndex,
             + 0.01f * voice.noteDetuneCents;
         const float bentTension = tensionSemitones != 0.0f
             ? bentStringTension(tension, axialRigidity,
-                                std::exp2(tensionSemitones / 12.0f))
+                                math::Exp2(tensionSemitones / 12.0f))
             : tension;
         const float designSemitones = memberBendSemitones
             + 0.01f * voice.noteDetuneCents;
         const float designTension = designSemitones != 0.0f
             ? bentStringTension(tension, axialRigidity,
-                                std::exp2(designSemitones / 12.0f))
+                                math::Exp2(designSemitones / 12.0f))
             : tension;
         geometry.value = { soundingLength, speakingFret,
             contactPeriodSamples, frequency, lossDesignFrequency,
@@ -7843,10 +7181,10 @@ void AculeleEngine::configureVoice(Voice& voice, int stringIndex,
     // clearDelay always runs: it also resets the loops.
     const VoiceConfigurationKey configurationKey {
         voiceConfigurationGeneration_, stoppedMidi, voice.openMidi,
-        exact::bits(frequency), exact::bits(tensionSemitones),
-        exact::bits(soundingLength), exact::bits(pitch.speakingFret),
-        exact::bits(lossDesignFrequency),
-        exact::bits(parameters_.stringAge), exact::bits(palmMute_) };
+        math::BitsOf(frequency), math::BitsOf(tensionSemitones),
+        math::BitsOf(soundingLength), math::BitsOf(pitch.speakingFret),
+        math::BitsOf(lossDesignFrequency),
+        math::BitsOf(parameters_.stringAge), math::BitsOf(palmMute_) };
     // Every nail stroke takes the Pick's release too (nailStroke).
     const bool usePickReference = (clearDelay || refreshPickReference)
         && picksAtReferenceRate();
@@ -7880,9 +7218,9 @@ void AculeleEngine::configureVoice(Voice& voice, int stringIndex,
     // The plain strings' age cutoff falls as exp(-0.9 age) (it was -1.25):
     // at age 1 the high E above the 12th fret lost its upper partials four
     // times faster than the wound strings gained any loss at all.
-    const float cutoff = 12500.0f * std::exp(-0.9f * age)
+    const float cutoff = 12500.0f * math::Exp(-0.9f * age)
         * physicalCalibration_.highLossCutoffScale;
-    const float lowpassCoefficient = std::exp(
+    const float lowpassCoefficient = math::Exp(
         -twoPi * clamp(cutoff, 1200.0f,
                        0.44f * 48000.0f)
         * (1.0f / 48000.0f));
@@ -7898,8 +7236,8 @@ void AculeleEngine::configureVoice(Voice& voice, int stringIndex,
     // no muted notes. Pressure scales the rate, so zero is an exact no-op
     // rather than a four-second floor.
     const float handRate = palmMute_ > 0.0f
-        ? palmMute_ / std::exp(std::log(4.0f)
-            + palmMute_ * (std::log(0.080f) - std::log(4.0f)))
+        ? palmMute_ / math::Exp(math::Log(4.0f)
+            + palmMute_ * (math::Log(0.080f) - math::Log(4.0f)))
         : 0.0f;
     // A soft contact damps the top faster than the fundamental. Adding exactly
     // the extra per-round-trip loss that a 0.62 high-to-fundamental T60 ratio
@@ -7909,9 +7247,9 @@ void AculeleEngine::configureVoice(Voice& voice, int stringIndex,
     // settling. Using the original MIDI pitch applies this loss too often
     // on a raised note, changing the hand's time scale with the wheel.
     const float mutedHighLoss = handRate > 0.0f
-        ? clamp(1.0f - (1.0f - highLoss) * std::pow(0.001f,
+        ? clamp(1.0f - (1.0f - highLoss) * static_cast<float>(math::Pow(0.001,
               (1.0f / 0.62f - 1.0f) * handRate
-              / std::max(frequency, 1.0f)), 0.0f, 0.95f)
+              / std::max(frequency, 1.0f))), 0.0f, 0.95f)
         : highLoss;
 
     // The broad one-pole shelf that stood in for the strings' frequency-
@@ -7933,34 +7271,30 @@ void AculeleEngine::configureVoice(Voice& voice, int stringIndex,
     const float highestFitFrequency = std::min(
         tunedMidiFrequency(voice.openMidi + fretCount + 12),
         static_cast<float>(0.42 * sampleRate_
-            / stretchedPartial(3.0, inharmonicity)));
+            / filters::StretchedPartial(3.0, inharmonicity)));
     const float dispersionFitFrequency = std::min(lossDesignFrequency,
                                                    highestFitFrequency);
     constexpr float designBroadLossCoefficient = broadLossCoefficient;
-    // Inside that supported band dispersion includes the loss section's
-    // phase at the physical playing frequency. A 0.1% pitch change (1.73 cents)
-    // invalidates the design at the same rate as the existing 0.2% B bound
-    // for a tension bend; the tiny attack excursion still uses the scaled
-    // allpass coefficients without rerunning the iterative solve. The hand
-    // only adds loss and does not invalidate this intrinsic string design.
+    // A bend or a vibrato moves B continuously, and this design is an iterative
+    // solve, so B is only re-solved once it has moved 0.2% (and frequency 0.1%,
+    // 1.73 cents, while the tiny attack excursion uses the scaled allpass
+    // coefficients without re-solving). That relative B tolerance applies to
+    // every caller, not only a moving bend: the one other continuous route into
+    // B is physical.stiffnessScale, and a fitted move of it smaller than 0.2%
+    // leaves the allpass as designed until something else here changes. 0.2% of
+    // B is 0.03 cents of H12 stretch on a low E, two orders below the 3-cent
+    // tolerance the dispersion test holds, and every discrete change that
+    // reaches here - fret, tuning, string set, a calibration edit worth
+    // hearing - moves B by far more than that. The hand only adds loss and does
+    // not invalidate this intrinsic string design.
     const bool dispersionDesignChanged = clearDelay
-        || exact::abs(voice.dispersionDesignFrequency - lossDesignFrequency)
+        || math::Abs(voice.dispersionDesignFrequency - lossDesignFrequency)
                > std::max(1.0e-4f, 0.001f * lossDesignFrequency)
-        // A bend or a vibrato moves B continuously, and this design is an
-        // iterative solve, so B is only re-solved once it has moved 0.2%.
-        // That relative tolerance applies to every caller, not only to a
-        // moving bend: the one other continuous route into B is
-        // physical.stiffnessScale, and a fitted move of it smaller than 0.2%
-        // now leaves the allpass as designed until something else here
-        // changes. 0.2% of B is 0.03 cents of H12 stretch on a low E, two
-        // orders below the 3-cent tolerance the dispersion test holds, and
-        // every discrete change that reaches here - fret, tuning, string set,
-        // a calibration edit worth hearing - moves B by far more than that.
-        || exact::abs(voice.dispersionDesignInharmonicity - inharmonicity)
+        || math::Abs(voice.dispersionDesignInharmonicity - inharmonicity)
                > std::max(1.0e-9f, 0.002f * inharmonicity)
-        || exact::abs(voice.dispersionDesignAge - age) > 1.0e-5f
-        || exact::abs(voice.dispersionDesignFrequencyLossScale
-                    - physical.frequencyLossScale) > 1.0e-5f;
+        || math::Abs(voice.dispersionDesignAge - age) > 1.0e-5f
+        || math::Abs(voice.dispersionDesignFrequencyLossScale
+                     - physical.frequencyLossScale) > 1.0e-5f;
     // The string's own loss sections, for the physical frequency and tension
     // the dispersion is designed for: the existing linear-frequency air-loss
     // approximation and the material's bending loss (ukuleleStringLoss).
@@ -7970,12 +7304,12 @@ void AculeleEngine::configureVoice(Voice& voice, int stringIndex,
     // already made when one matches exactly, otherwise solved and kept.
     const auto bendingSection = [&] (double fundamental, double rate)
     {
-        return bendingLossSection(static_cast<double>(bendingFactor),
+        return filters::DesignBendingLoss(static_cast<double>(bendingFactor),
             static_cast<double>(inharmonicity), fundamental, rate);
     };
     const auto constantSection = [&] (double fundamental, double rate)
     {
-        return constantLossSection(static_cast<double>(constantLoss),
+        return filters::DesignConstantLoss(static_cast<double>(constantLoss),
             static_cast<double>(inharmonicity), fundamental, rate);
     };
     if (dispersionDesignChanged)
@@ -8027,7 +7361,7 @@ void AculeleEngine::configureVoice(Voice& voice, int stringIndex,
     DispersionSections dispersion;
     for (std::size_t section = 0; section < dispersionSectionCount; ++section)
     {
-        secondOrderAllpassCoefficients(static_cast<double>(omega),
+        filters::SecondOrderAllpassCoefficients(static_cast<double>(omega),
             voice.dispersionDesign.decayRatios[section],
             voice.dispersionDesign.poleRatios[section], dispersion.a1[section],
             dispersion.a2[section]);
@@ -8117,7 +7451,7 @@ void AculeleEngine::configureVoice(Voice& voice, int stringIndex,
             * static_cast<float>(1.0 / referenceRate);
         DispersionSections referenceDispersion;
         for (std::size_t section = 0; section < dispersionSectionCount; ++section)
-            secondOrderAllpassCoefficients(static_cast<double>(referenceOmega),
+            filters::SecondOrderAllpassCoefficients(static_cast<double>(referenceOmega),
                 decayRatios[section], poleRatios[section],
                 referenceDispersion.a1[section], referenceDispersion.a2[section]);
         referenceDispersion.used[1] = decayRatios[1] > 0.0f;
@@ -8131,14 +7465,14 @@ void AculeleEngine::configureVoice(Voice& voice, int stringIndex,
     const auto bridgePort = bridgePortMobility(frequency, stringIndex);
     const float measuredBridgeDelay = bridgePhaseDelay(bridgePort, frequency,
                                                        stringIndex);
-    const float desiredPeriodGain = std::pow(0.001f,
-        1.0f / std::max(fundamentalT60 * frequency, 1.0f));
+    const float desiredPeriodGain = static_cast<float>(math::Pow(0.001,
+        1.0 / std::max(fundamentalT60 * frequency, 1.0f)));
     const float unbentImpedance = stringImpedance(parameters_, stringIndex, voice.openMidi) * masterTuneRatio_;
-    const float nominalPeriodGain = std::pow(0.001f,
-        1.0f / std::max(fundamentalT60 * lossDesignFrequency, 1.0f));
+    const float nominalPeriodGain = static_cast<float>(math::Pow(0.001,
+        1.0 / std::max(fundamentalT60 * lossDesignFrequency, 1.0f)));
     const float coupledDetune = coupledPolarisationDetune(
         voice, stringIndex, unbentImpedance, unbentImpedance
-            * exact::sqrt((bentTension / tension) / (1.0f
+            * math::Sqrt((bentTension / tension) / (1.0f
                 + (bentTension - tension) / std::max(axialRigidity, 1.0f))),
         lossDesignFrequency, nominalPeriodGain,
         nominalPeriodGain);
@@ -8306,7 +7640,7 @@ void AculeleEngine::configureVoice(Voice& voice, int stringIndex,
     const float stretchedMass = 1.0f
         + (bentTension - tension) / std::max(axialRigidity, 1.0f);
     voice.tensionNewtons = bentTension;
-    voice.bendImpedanceScale = exact::sqrt((bentTension / tension)
+    voice.bendImpedanceScale = math::Sqrt((bentTension / tension)
                                          / stretchedMass);
     voice.bendWaveSpeedScale = (bentTension / tension) / voice.bendImpedanceScale;
     if (clearDelay)
@@ -8358,7 +7692,7 @@ float AculeleEngine::loopFundamental(const Voice& voice) const noexcept
     const float bend = voiceBend(voice).performed;
     if (bend == 0.0f)
         return unbent;
-    return clamp(unbent * std::exp2(clamp(bend, -192.0f, 192.0f) / 12.0f),
+    return clamp(unbent * math::Exp2(clamp(bend, -192.0f, 192.0f) / 12.0f),
                  static_cast<float>(sampleRate_) / (activeDelaySamples() - 3.0f),
                  0.24f * static_cast<float>(sampleRate_));
 }
@@ -8366,13 +7700,13 @@ float AculeleEngine::loopFundamental(const Voice& voice) const noexcept
 // The loss per trip round a loop at this fundamental that gives this T60.
 float AculeleEngine::handDamping(float t60Seconds, float fundamental) noexcept
 {
-    return std::pow(0.001f, 1.0f / std::max(t60Seconds * fundamental, 1.0f));
+    return static_cast<float>(math::Pow(0.001, 1.0 / std::max(t60Seconds * fundamental, 1.0f)));
 }
 
 void AculeleEngine::updateAttackPitch(Voice& voice, int stringIndex) noexcept
 {
     if (!voice.played || !(voice.attackSlopeEnergy > 0.0f)
-        || !exact::isfinite(voice.attackSlopeEnergy))
+        || !math::IsFinite(voice.attackSlopeEnergy))
     {
         voice.attackPitchCents = 0.0f;
         return;
@@ -8401,8 +7735,8 @@ void AculeleEngine::updateAttackPitch(Voice& voice, int stringIndex) noexcept
     const float bendingStiffness = pi * pi * youngsModulus * secondMoment
         / lengthSquared;
     const float ratio = tensionIncrease / (tension + bendingStiffness);
-    const float cents = 1200.0f * std::log2(exact::sqrt(1.0f + ratio));
-    voice.attackPitchCents = exact::isfinite(cents)
+    const float cents = 1200.0f * math::Log2(math::Sqrt(1.0f + ratio));
+    voice.attackPitchCents = math::IsFinite(cents)
         ? clamp(cents, 0.0f, 20.0f) : 0.0f;
 }
 
@@ -8467,7 +7801,7 @@ float AculeleEngine::vibratoSemitones(const Voice& voice,
     const float fretShare = firstFretShare + (1.0f - firstFretShare)
         * clamp((voice.speakingFret - 1.0f) / 5.0f, 0.0f, 1.0f);
     return stoppingWeight * fretShare * fullWheelSemitones * depthBias * vibrato_ * vibratoOnset_
-        * 0.5f * std::sin(vibratoPhase_);
+        * 0.5f * static_cast<float>(math::Sin(static_cast<double>(vibratoPhase_)));
 }
 
 float AculeleEngine::effectiveTouch(float velocity) const noexcept
@@ -8528,7 +7862,7 @@ constexpr float shiftWanderHz = 12.0f;
 float unitPowerGain(float spreadDb, float draw) noexcept
 {
     const float k = spreadDb * 0.11512925f; // ln(10) / 20
-    return std::exp(k * draw - k * k);
+    return math::Exp(k * draw - k * k);
 }
 
 float shiftPressureGain(std::uint32_t& state) noexcept
@@ -8573,7 +7907,7 @@ float AculeleEngine::frettingPitchHalfWidth(int stringIndex, int openMidi) const
     const float finger = steelFingerPitchHalfWidthCents
         * (kappa / steelAxialStiffnessRatio)
         * (steelScaleLength / scaleLengthFor(parameters_.shape));
-    return exact::sqrt(openPitchHalfWidthCents * openPitchHalfWidthCents
+    return math::Sqrt(openPitchHalfWidthCents * openPitchHalfWidthCents
                        + finger * finger);
 }
 
@@ -8806,9 +8140,9 @@ void AculeleEngine::initialisePluck(Voice& voice, int stringIndex,
         // frets remain below this knee and keep exact physical travel.
         constexpr float sharedLimit = (handLimit - lowestPoint) / takeSpread - 0.30f;
         constexpr float sharedKnee = 0.5f * sharedLimit;
-        const float travel = exact::abs(sharedOffset);
+        const float travel = math::Abs(sharedOffset);
         if (travel > sharedKnee)
-            sharedOffset = std::copysign(sharedLimit
+            sharedOffset = math::Copysign(sharedLimit
                 - sharedKnee * sharedKnee / travel, sharedOffset);
         takeOffset = takeSpread * (sharedOffset + 0.30f * positionDraw);
     }
@@ -8816,7 +8150,7 @@ void AculeleEngine::initialisePluck(Voice& voice, int stringIndex,
     const float highRegisterLength = highRegisterFretPivot * scaleLength;
     const float effectivePluckLength = (parameters_.picking != PickingTechnique::Strum
         && soundingLength < highRegisterLength)
-        ? highRegisterLength * std::pow(soundingLength / highRegisterLength, 0.35f)
+        ? highRegisterLength * static_cast<float>(math::Pow(soundingLength / highRegisterLength, 0.35f))
         : soundingLength;
     float basePosition = hasTimbre
         ? 0.05f + 0.41f * mpeTimbre_[channelIndex]
@@ -8899,8 +8233,8 @@ void AculeleEngine::initialisePluck(Voice& voice, int stringIndex,
         constexpr double halfWidth = 0.1151292546497022842; // ln(10)/20: 1 dB
         // Unit linear mean for the independent uniform draw. Sharing hand
         // pressure reduces its spread without adding a positive gain bias.
-        strumLevelGain = static_cast<float>(std::exp(halfWidth * forceVariation)
-            * halfWidth / std::sinh(halfWidth));
+        strumLevelGain = static_cast<float>(math::Exp(halfWidth * forceVariation)
+            * halfWidth / math::Sinh(halfWidth));
         // The same corpus strikes a muted string a median 4.6 dB under that
         // string's own played attacks (Tools/MeasureMutedStrokes.py): the
         // finger on it takes part of the pick's push.
@@ -8930,8 +8264,9 @@ void AculeleEngine::initialisePluck(Voice& voice, int stringIndex,
         constexpr float midNeckString = 0.5f * static_cast<float>(stringCount - 1);
         const float upstrokeTiltDbPerString = performanceRealism_.strokeEdges ? 0.30f : 0.9f;
         if (voice.pluckParallelSign < 0.0f && performanceRealism_.strokeDepth)
-            strumLevelGain *= std::pow(10.0f, (upstrokeMidNeckDb + upstrokeTiltDbPerString
-                * (static_cast<float>(stringIndex) - midNeckString)) / 20.0f);
+            strumLevelGain *= static_cast<float>(math::DecibelsToGain(
+                static_cast<double>(upstrokeMidNeckDb + upstrokeTiltDbPerString
+                    * (static_cast<float>(stringIndex) - midNeckString))));
         strumLevelGain *= voice.strokeEdgeGain;
     }
     // No hand plucks twice with quite the same force. A ukulele player's
@@ -8980,7 +8315,7 @@ void AculeleEngine::initialisePluck(Voice& voice, int stringIndex,
             const float previousVelocity = voice.lastPluckVelocity;
             const double previousForce = static_cast<double>(previousVelocity)
                 * (0.92 + 0.08 * effectiveTouch(voice.lastPluckVelocity));
-            const double forceChange = exact::abs(std::log(nominalForce / previousForce));
+            const double forceChange = math::Abs(math::Log(nominalForce / previousForce));
             weight = 1.0 - fade(elapsed) * (1.0 - fade(forceChange / (2.0 * halfWidth)));
         }
         if (remembered && sampleClock_ == voice.lastPluckSample)
@@ -8998,9 +8333,9 @@ void AculeleEngine::initialisePluck(Voice& voice, int stringIndex,
             // velocity or crossing the memory endpoint then cannot switch
             // which random hand residual a later otherwise identical
             // contact receives.
-            const double drawGain = std::exp(halfWidth
+            const double drawGain = math::Exp(halfWidth
                 * xorshiftNoise(voice.pluckForceState)) * halfWidth
-                / std::sinh(halfWidth);
+                / math::Sinh(halfWidth);
             voice.pluckForceGain = static_cast<float>(1.0 + weight * (drawGain - 1.0));
         }
     }
@@ -9077,7 +8412,7 @@ void AculeleEngine::initialisePluck(Voice& voice, int stringIndex,
     for (int string = 0; string < stringCount; ++string)
         concertTensionProduct *= soldStringTension(concertSet, string,
             midiFrequency(concertNotes[static_cast<std::size_t>(string)]));
-    const float stringForceRatio = exact::sqrt(exact::sqrt(concertTensionProduct))
+    const float stringForceRatio = math::Sqrt(math::Sqrt(concertTensionProduct))
         / stringTension(parameters_, stringIndex, midiFrequency(voice.openMidi));
     const float releasedAmplitude = amplitude * releaseScale
         * pointCompliance * tensionCompliance * stringForceRatio;
@@ -9125,7 +8460,7 @@ void AculeleEngine::initialisePluck(Voice& voice, int stringIndex,
     const bool pick = parameters_.picking == PickingTechnique::Pick || nail;
     const float nominalShare = pick
         ? physicalCalibration_.pickReleaseVelocityShare
-            * std::pow(v, physicalCalibration_.pickReleaseVelocityExponent)
+            * static_cast<float>(math::Pow(v, physicalCalibration_.pickReleaseVelocityExponent))
         : 0.0f;
     // No two nail plucks meet the string alike: more nail and the string is
     // dragged off the edge at speed, more flesh and it rolls off the pad
@@ -9161,14 +8496,14 @@ void AculeleEngine::initialisePluck(Voice& voice, int stringIndex,
         hash *= 0x846ca68bu;
         hash ^= hash >> 16;
         const float draw = 2.0f * static_cast<float>(hash) / 4294967295.0f - 1.0f;
-        releaseShare = nominalShare * std::exp2(nailShareOctaves * draw);
-        nailShareGain = exact::sqrt(exact::sqrt(
+        releaseShare = nominalShare * math::Exp2(nailShareOctaves * draw);
+        nailShareGain = math::Sqrt(math::Sqrt(
             (1.0f + nominalShare) / (1.0f + releaseShare)));
     }
     // Touch is how fast the hand lets go: a firm touch releases the string
     // over a smaller effective edge, a soft one over a larger, two octaves
     // of radius across the control and none at its default.
-    const float releaseTouch = std::exp2(2.0f * (0.58f - parameters_.touch));
+    const float releaseTouch = math::Exp2(2.0f * (0.58f - parameters_.touch));
     // A firmer contact is slightly less compliant. This small release-radius
     // change shares the gesture's angle/force state, not a new Touch draw.
     // Explicit member pressure remains the player's own contact expression.
@@ -9229,7 +8564,7 @@ void AculeleEngine::initialisePluck(Voice& voice, int stringIndex,
     const float localCompliance = (soundingLength / scaleLength)
         * position * (1.0f - position) / referencePointCompliance;
     const float boundaryCompliance = performanceRealism_.pluckBoundaryCompliance
-        ? clamp(std::pow(localCompliance, 0.22f), 0.72f, 1.35f)
+        ? clamp(static_cast<float>(math::Pow(localCompliance, 0.22f)), 0.72f, 1.35f)
         : 1.0f;
     if (pick)
         slipPole = plectrumSlipPole(voice, releasedAmplitude, heldDistance,
@@ -9250,13 +8585,13 @@ void AculeleEngine::initialisePluck(Voice& voice, int stringIndex,
             heldDistance, soundingLength, scaleLength,
             fingerReleaseRadius * releaseTouch * gestureCompliance
                 * boundaryCompliance * releaseGestureScale
-                * std::pow(contactForce, fingerContactForceExponent));
+                * math::Pow(contactForce, fingerContactForceExponent));
         if (referencePole > 0.0 && pole > 0.0)
         {
-            const double referenceTau = -1.0 / std::log(referencePole);
-            const double tau = std::max(-1.0 / std::log(pole),
+            const double referenceTau = -1.0 / math::Log(referencePole);
+            const double tau = std::max(-1.0 / math::Log(pole),
                                         referenceTau / releaseBoostLimit);
-            const double bounded = std::exp(-1.0 / tau);
+            const double bounded = math::Exp(-1.0 / tau);
             // The Thumb keeps its approved reference-normalised periodic
             // wave, but the skin's roughness still cannot unload faster than
             // this actual contact. Keep the finite time even when the two
@@ -9288,7 +8623,7 @@ void AculeleEngine::initialisePluck(Voice& voice, int stringIndex,
         loop.reset();
         loop.setCurrentDelay(loop.targetDelay);
         const int length = std::clamp(
-            static_cast<int>(std::round(loop.targetDelay)), 8,
+            static_cast<int>(math::Round(loop.targetDelay)), 8,
             activeDelaySamples() - 3);
         // The two planes are released a little apart (-0.006 and +0.009 of
         // the string, authored), so their spectra are not one comb twice.
@@ -9309,8 +8644,8 @@ void AculeleEngine::initialisePluck(Voice& voice, int stringIndex,
         const float localPosition = clamp((position
             + (polarisation == 0 ? -0.006f : 0.009f)) * frameScale, 0.01f, 0.95f);
         const float polarisationGain = polarisation == 0
-            ? exact::sqrt(voice.polarisationMix)
-            : voice.pluckParallelSign * exact::sqrt(1.0f - voice.polarisationMix);
+            ? math::Sqrt(voice.polarisationMix)
+            : voice.pluckParallelSign * math::Sqrt(1.0f - voice.polarisationMix);
         // The hand held the string aside before it let go, so the saddle
         // carried the static force of the string's slope there, T y / a,
         // and the top stood deflected under it. The wave written here
@@ -9388,7 +8723,7 @@ void AculeleEngine::initialisePluck(Voice& voice, int stringIndex,
         const float contactSamples = pick
             ? 0.35f * apertureSamples
             : thumbPad
-                ? exact::sqrt(4.0f * apertureSamples * apertureSamples + 6.25f)
+                ? math::Sqrt(4.0f * apertureSamples * apertureSamples + 6.25f)
                 : apertureSamples;
         // The aperture is a fraction of the string, fitted on Acustra's
         // 648 mm scale; the same finger covers 0.648/L more of a ukulele's.
@@ -9416,11 +8751,11 @@ void AculeleEngine::initialisePluck(Voice& voice, int stringIndex,
         // the same variance as the former [1,4,6,4,1]/16 spatial atoms.
         // This is a numerical profile candidate, not a measured finger shape.
         const double sigma = aperture;
-        const double gaussianPi = std::acos(-1.0);
+        constexpr double gaussianPi = math::kPi;
         const double cornerScale = 1.0
             / (static_cast<double>(localPosition) * (1.0 - localPosition));
         const double epsilon = std::numeric_limits<double>::epsilon();
-        const bool uniformToPrecision = std::exp(
+        const bool uniformToPrecision = math::Exp(
             -2.0 * gaussianPi * gaussianPi * sigma * sigma)
             * cornerScale / 6.0 <= epsilon;
         // The reset delay is already the exact endpoint-subtracted uniform
@@ -9430,7 +8765,7 @@ void AculeleEngine::initialisePluck(Voice& voice, int stringIndex,
         // q(z)=sigma*phi(|z|/sigma)-|z|*Phi(-|z|/sigma), q''=G-delta.
         // For R>=1 the four omitted image tails sum to no more than
         // 4*sigma*(1+sigma)*phi(R)*cornerScale. This R bounds that by epsilon.
-        const double radius = sigma * exact::sqrt(-2.0 * std::log(
+        const double radius = sigma * math::Sqrt(-2.0 * math::Log(
             epsilon / (4.0 * sigma * (1.0 + sigma) * cornerScale)));
         const double inverseSigma = 1.0 / sigma;
         const auto gaussianCorner = [] (double z)
@@ -9452,11 +8787,11 @@ void AculeleEngine::initialisePluck(Voice& voice, int stringIndex,
         const auto periodicCorner = [&] (double phase)
         {
             double sum = 0.0;
-            const int first = static_cast<int>(std::ceil(phase - radius));
-            const int last = static_cast<int>(exact::floor(phase + radius));
+            const int first = static_cast<int>(math::Ceil(phase - radius));
+            const int last = static_cast<int>(math::Floor(phase + radius));
             for (int image = first; image <= last; ++image)
             {
-                const double distance = exact::abs(phase - image);
+                const double distance = math::Abs(phase - image);
                 sum += sigma * gaussianCorner(distance * inverseSigma);
             }
             return sum;
@@ -9465,7 +8800,7 @@ void AculeleEngine::initialisePluck(Voice& voice, int stringIndex,
         {
             // The caller's phase is in (-1,1). With radius < 1/2, at most
             // the nearest periodic image contributes to the existing sum.
-            const double absolute = exact::abs(phase);
+            const double absolute = math::Abs(phase);
             const double distance = std::min(absolute, 1.0 - absolute);
             return distance <= radius
                 ? sigma * gaussianCorner(distance * inverseSigma) : 0.0;
@@ -9496,7 +8831,7 @@ void AculeleEngine::initialisePluck(Voice& voice, int stringIndex,
                     const float shifted = phase + static_cast<float>(shift)
                                                   / static_cast<float>(modes);
                     sum += smoothedTriangleAt(static_cast<double>(shifted)
-                                              - exact::floor(shifted));
+                                              - math::Floor(shifted));
                 }
                 return sum / static_cast<float>(modes);
             };
@@ -9527,12 +8862,12 @@ void AculeleEngine::initialisePluck(Voice& voice, int stringIndex,
                 // edges; cornerAt retains the exact original radius check.
                 const auto firstAt = [&] (double phase)
                 {
-                    return std::clamp(static_cast<int>(exact::floor(phase * length)) - 1,
+                    return std::clamp(static_cast<int>(math::Floor(phase * length)) - 1,
                                       0, length);
                 };
                 const auto lastAt = [&] (double phase)
                 {
-                    return std::clamp(static_cast<int>(std::ceil(phase * length)) + 2,
+                    return std::clamp(static_cast<int>(math::Ceil(phase * length)) + 2,
                                       0, length);
                 };
                 const std::array<std::array<int, 2>, 3> supports {{
@@ -9596,7 +8931,7 @@ void AculeleEngine::initialisePluck(Voice& voice, int stringIndex,
         // conservative authored work bound, not a fitted hand-force law.
         if (cross > 0.0 && freshEnergy > 0.0)
             voice.repluckForceGain = static_cast<float>(freshEnergy
-                / (cross + std::sqrt(cross * cross + freshEnergy * freshEnergy)));
+                / (cross + math::Sqrt(cross * cross + freshEnergy * freshEnergy)));
         for (int plane = 0; plane < 2; ++plane)
             mergeRepluckLoop(voice.loops[static_cast<std::size_t>(plane)],
                 repluckOldLoops_[static_cast<std::size_t>(plane)], voice.repluckForceGain,
@@ -9611,7 +8946,7 @@ void AculeleEngine::initialisePluck(Voice& voice, int stringIndex,
     for (auto& loop : voice.loops)
     {
         const int length = std::clamp(
-            static_cast<int>(std::round(merge ? loop.currentDelay : loop.targetDelay)), 8,
+            static_cast<int>(math::Round(merge ? loop.currentDelay : loop.targetDelay)), 8,
             activeDelaySamples() - 3);
         const auto at = [&] (int sample)
         {
@@ -9630,7 +8965,7 @@ void AculeleEngine::initialisePluck(Voice& voice, int stringIndex,
         }
         slopeEnergy += static_cast<double>(length) * squaredDifferences;
     }
-    voice.attackSlopeEnergy = exact::isfinite(slopeEnergy)
+    voice.attackSlopeEnergy = math::IsFinite(slopeEnergy)
         ? static_cast<float>(std::max(slopeEnergy, 0.0)) : 0.0f;
     voice.observedSlopeEnergy = voice.attackSlopeEnergy;
     updateAttackPitch(voice, stringIndex);
@@ -9659,7 +8994,7 @@ void AculeleEngine::initialisePluck(Voice& voice, int stringIndex,
     if (voice.harmonic > 1)
         voice.excitationEnvelope = 0.0f;
     const float burstSeconds = 0.0046f - 0.0025f * touch;
-    voice.excitationDecay = std::exp(-1.0f
+    voice.excitationDecay = math::Exp(-1.0f
         / (std::max(burstSeconds, 0.0004f) * static_cast<float>(sampleRate_)));
     voice.excitationColour = 0.10f + 0.62f * touch;
     voice.excitationLowpass = 0.0f;
@@ -9686,14 +9021,14 @@ void AculeleEngine::initialisePluck(Voice& voice, int stringIndex,
     // Freeze the corner at actual contact (including scheduled controls),
     // and cache only its force-independent colour part across attacks.
     const float burstRateRatio = static_cast<float>(sampleRate_) / 48000.0f;
-    if (exact::bits(voice.excitationColour) != voice.excitationCoefficientColour
-        || exact::bits(burstRateRatio) != voice.excitationCoefficientRate)
+    if (math::BitsOf(voice.excitationColour) != voice.excitationCoefficientColour
+        || math::BitsOf(burstRateRatio) != voice.excitationCoefficientRate)
     {
         const float referenceCoefficient = 0.05f + 0.42f * voice.excitationColour;
-        voice.excitationCoefficient = 1.0f - std::pow(
-            1.0f - referenceCoefficient, 1.0f / burstRateRatio);
-        voice.excitationCoefficientColour = exact::bits(voice.excitationColour);
-        voice.excitationCoefficientRate = exact::bits(burstRateRatio);
+        voice.excitationCoefficient = 1.0f - static_cast<float>(math::Pow(
+            1.0f - referenceCoefficient, 1.0f / burstRateRatio));
+        voice.excitationCoefficientColour = math::BitsOf(voice.excitationColour);
+        voice.excitationCoefficientRate = math::BitsOf(burstRateRatio);
     }
     voice.excitationReleaseCoefficient = voice.excitationCoefficient;
     if (performanceRealism_.contactRelease && !pick
@@ -9830,7 +9165,7 @@ void AculeleEngine::conditionRepluckContact(StringLoop& loop,
     if (!(position > 0.0f && position < 1.0f))
         return;
     const float period = loop.currentDelay;
-    const int length = std::clamp(static_cast<int>(std::ceil(period)) + 1,
+    const int length = std::clamp(static_cast<int>(math::Ceil(period)) + 1,
                                   4, static_cast<int>(loop.delay.size()) - 2);
     const auto at = [&] (int age) -> float&
     {
@@ -9944,7 +9279,7 @@ void AculeleEngine::conditionRepluckContact(StringLoop& loop,
                 += contactWeight[static_cast<std::size_t>(axis)];
         previous = current;
     }
-    if (!(norm[0] > 0.0) || !exact::isfinite(cross[0]))
+    if (!(norm[0] > 0.0) || !math::IsFinite(cross[0]))
         return;
     std::array<double, 2> removed { cross[0] / norm[0], 0.0 };
     const double determinant = norm[0] * norm[1] - mixedNorm * mixedNorm;
@@ -9997,7 +9332,7 @@ std::array<double, 2> AculeleEngine::repluckIncrementWork(
     const StringLoop& fresh, const StringLoop& previous,
     float* alignedIncrements) noexcept
 {
-    const int length = std::clamp(static_cast<int>(std::ceil(previous.currentDelay)) + 1,
+    const int length = std::clamp(static_cast<int>(math::Ceil(previous.currentDelay)) + 1,
                                   4, static_cast<int>(previous.delay.size()) - 2);
     const auto at = [&] (int age)
     {
@@ -10025,7 +9360,7 @@ std::array<double, 2> AculeleEngine::repluckIncrementWork(
 void AculeleEngine::mergeRepluckLoop(StringLoop& fresh, StringLoop& previous,
                                      float gain, const float* alignedIncrements) noexcept
 {
-    const int length = std::clamp(static_cast<int>(std::ceil(previous.currentDelay)) + 1,
+    const int length = std::clamp(static_cast<int>(math::Ceil(previous.currentDelay)) + 1,
                                   4, static_cast<int>(previous.delay.size()) - 2);
     for (int age = 0; age < length; ++age)
         previous.delay[static_cast<std::size_t>(
@@ -10192,9 +9527,9 @@ void AculeleEngine::captureTail(Voice& voice) noexcept
         && !voice.legatoContactTravel.active && voice.legatoContactSamples == 0
         && voice.repluckArrivals.remaining == 0
         && !(voice.loops[0].gestureContact.active
-            && exact::abs(voice.loops[0].gestureContact.memory) > 1.0e-12f)
+            && math::Abs(voice.loops[0].gestureContact.memory) > 1.0e-12f)
         && !(voice.loops[1].gestureContact.active
-            && exact::abs(voice.loops[1].gestureContact.memory) > 1.0e-12f))
+            && math::Abs(voice.loops[1].gestureContact.memory) > 1.0e-12f))
     {
         voice.tailActive = false;
         voice.tailRetiring = false;
@@ -10288,14 +9623,14 @@ void AculeleEngine::updateTailHandLoss(Voice& voice) noexcept
     // Redesigning the old delay, dispersion or intrinsic filters here would
     // make its old note follow the newly fretted one.
     const float handRate = palmMute_ > 0.0f
-        ? palmMute_ / std::exp(std::log(4.0f)
-            + palmMute_ * (std::log(0.080f) - std::log(4.0f)))
+        ? palmMute_ / math::Exp(math::Log(4.0f)
+            + palmMute_ * (math::Log(0.080f) - math::Log(4.0f)))
         : 0.0f;
     const float highLoss = voice.tailHandIntrinsicHighLoss;
     const float mutedHighLoss = handRate > 0.0f
-        ? clamp(1.0f - (1.0f - highLoss) * std::pow(0.001f,
+        ? clamp(1.0f - (1.0f - highLoss) * static_cast<float>(math::Pow(0.001,
               (1.0f / 0.62f - 1.0f) * handRate
-              / std::max(voice.tailHandFrequency, 1.0f)), 0.0f, 0.95f)
+              / std::max(voice.tailHandFrequency, 1.0f))), 0.0f, 0.95f)
         : highLoss;
     float fundamentalT60 = voice.tailHandIntrinsicT60;
     if (handRate > 0.0f)
@@ -10311,8 +9646,8 @@ void AculeleEngine::updateTailHandLoss(Voice& voice) noexcept
             loop.bendingLossA1, loop.bendingLossA2, omega)
             * constantLossMagnitude(loop.constantLossGain, loop.constantLossA1,
                 loop.constantLossA2, loop.constantLossN2, omega));
-    const float loopGain = std::pow(0.001f,
-        1.0f / std::max(fundamentalT60 * frequency, 1.0f))
+    const float loopGain = static_cast<float>(math::Pow(0.001,
+        1.0 / std::max(fundamentalT60 * frequency, 1.0f)))
         / std::max(filterGain, 0.50f);
     voice.tailLoop.setLoopGain(clamp(loopGain, 0.70f, 0.999995f));
     voice.tailParallelLoop.setLoopGain(clamp(loopGain, 0.70f, 0.999995f));
@@ -10350,21 +9685,21 @@ void AculeleEngine::updateReleaseJoinWindow(Voice& voice) noexcept
         && std::numeric_limits<long double>::min_exponent == std::numeric_limits<double>::min_exponent,
         "Restricted math needs identical double and long-double precision");
 #endif
-    const long double nearest = std::round(static_cast<double>(duration));
+    const long double nearest = math::Round(static_cast<double>(duration));
 #else
     const long double nearest = std::round(duration);
 #endif
     const long double tolerance = std::min(0.125L,
         8.0L * std::numeric_limits<double>::epsilon() * std::max(1.0L, duration));
 #if defined(PH_LIBCPP_NO_LONG_DOUBLE_MATH)
-    const long double residue = std::abs(static_cast<double>(duration - nearest));
+    const long double residue = math::Abs(static_cast<double>(duration - nearest));
 #else
     const long double residue = std::abs(duration - nearest);
 #endif
     if (nearest >= 1.0L && residue <= tolerance)
         duration = nearest;
 #if defined(PH_LIBCPP_NO_LONG_DOUBLE_MATH)
-    const long double samples = std::ceil(static_cast<double>(duration));
+    const long double samples = math::Ceil(static_cast<double>(duration));
 #else
     const long double samples = std::ceil(duration);
 #endif
@@ -10437,7 +9772,7 @@ void AculeleEngine::beginRelease(Voice& voice, int stringIndex) noexcept
     // hand time exactly. Only loss changes: no refret or new excitation.
     constexpr float nominalReleaseVelocity = 64.0f / 127.0f;
     const float releaseScale = voice.releaseVelocity >= 0.0f
-        ? std::exp2(2.0f * (nominalReleaseVelocity
+        ? math::Exp2(2.0f * (nominalReleaseVelocity
             - clamp(voice.releaseVelocity, 0.0f, 1.0f))) : 1.0f;
     const float releaseSeconds = nominalReleaseSeconds * releaseScale;
     voice.releaseSeconds = releaseSeconds;
@@ -10479,7 +9814,7 @@ void AculeleEngine::beginGestureDamping(Voice& voice) noexcept
                                   0.0f, 0.22f);
     // Six milliseconds is an authored soft-contact relaxation time, not
     // a release T60 or a measured guitarist gesture duration.
-    const int relaxation = std::max(1, static_cast<int>(std::ceil(0.006 * sampleRate_)));
+    const int relaxation = std::max(1, static_cast<int>(math::Ceil(0.006 * sampleRate_)));
     for (auto& loop : voice.loops)
         loop.beginGestureContact(position, strength, relaxation);
 }
@@ -10545,7 +9880,7 @@ void AculeleEngine::beginReleaseFall(Voice& voice) noexcept
     voice.releaseFallDrop = 0.0f;
     voice.releaseFallDropPerPeriod = static_cast<float>(60.0 * controlPeriod
         / (static_cast<double>(voice.releaseSeconds) * sampleRate_));
-    voice.releaseFallPeriods = std::max(1, static_cast<int>(std::ceil(
+    voice.releaseFallPeriods = std::max(1, static_cast<int>(math::Ceil(
         stopDb / voice.releaseFallDropPerPeriod)));
 }
 
@@ -10559,7 +9894,7 @@ void AculeleEngine::advanceReleaseFall(Voice& voice) noexcept
     voice.releaseFallSemitones = -0.01f * voice.releaseFallScale
         * releaseFallCents(voice.releaseFallDrop);
     voice.releaseFallDelay = voice.contactPeriodSamples
-        * (std::exp2(-voice.releaseFallSemitones / 12.0f) - 1.0f);
+        * (math::Exp2(-voice.releaseFallSemitones / 12.0f) - 1.0f);
     for (auto& loop : voice.loops)
         loop.targetDelay = clamp(loop.configuredDelay + voice.releaseFallDelay,
             3.0f, static_cast<float>(activeDelaySamples() - 3));
@@ -10691,7 +10026,7 @@ double AculeleEngine::plectrumSlipPole(const Voice& voice,
     // A slide leaves both ratios one; this changes only tension bends.
     const float waveSpeed = voice.bendWaveSpeedScale == 1.0f
         ? unbentWaveSpeed : unbentWaveSpeed * voice.bendWaveSpeedScale;
-    const float heldMetres = exact::abs(releasedAmplitude)
+    const float heldMetres = math::Abs(releasedAmplitude)
         * std::max(physicalCalibration_.steelDisplacementScaleMetres, 1.0e-4f);
     const float a = clamp(heldDistance, 1.0e-3f, 0.999f * soundingLength);
     const float releaseSpeed = 0.5f * waveSpeed * heldMetres
@@ -10700,9 +10035,9 @@ double AculeleEngine::plectrumSlipPole(const Voice& voice,
         return 0.0;
     const double tauSamples = static_cast<double>(edgeRadius / releaseSpeed)
         * static_cast<double>(sampleRate_);
-    if (!(tauSamples > 1.0e-3) || !exact::isfinite(tauSamples))
+    if (!(tauSamples > 1.0e-3) || !math::IsFinite(tauSamples))
         return 0.0;
-    return std::exp(-1.0 / tauSamples);
+    return math::Exp(-1.0 / tauSamples);
 }
 
 // The slip scales each of the string's harmonics by |1/(1 + j omega tau)|,
@@ -10800,8 +10135,8 @@ void slipFrame(const At& at, int length, int period, double slipPole,
             return 0.0;
         const double difference = 1.0 - b;
         const double t = difference * difference
-            / (2.0 * b * (std::sqrt(2.0) - 1.0));
-        return 1.0 / (1.0 + t + std::sqrt(t) * std::sqrt(2.0 + t));
+            / (2.0 * b * (math::Sqrt(2.0) - 1.0));
+        return 1.0 / (1.0 + t + math::Sqrt(t) * math::Sqrt(2.0 + t));
     };
     both(padReleasePole(slipPole), false);
     if (unslipPole > 0.0)
@@ -10811,8 +10146,8 @@ void slipFrame(const At& at, int length, int period, double slipPole,
 
 int AculeleEngine::slipFrameLength(int length, float period) const noexcept
 {
-    const int frame = exact::isfinite(period)
-        ? static_cast<int>(std::lround(period)) : length;
+    const int frame = math::IsFinite(period)
+        ? static_cast<int>(math::Lround(period)) : length;
     return std::clamp(frame, length, static_cast<int>(releaseSlipFrame_.size()));
 }
 
@@ -10852,7 +10187,7 @@ void AculeleEngine::releaseOverPeriod(StringLoop& loop, int length, float period
         const double after = spread(frame);
         if (before > 0.0 && after > 0.0)
         {
-            const float scale = static_cast<float>(exact::sqrt(before / after));
+            const float scale = static_cast<float>(math::Sqrt(before / after));
             for (int sample = 0; sample < n; ++sample)
                 frame[sample] *= scale;
         }
@@ -10878,11 +10213,11 @@ void AculeleEngine::releaseOverPeriod(StringLoop& loop, int length, float period
     const auto history = [change, n] (int sample) { return change[sample % n]; };
     const float delayed = clamp(loop.currentDelay, 3.0f,
         static_cast<float>(static_cast<int>(loop.delay.size()) - 3));
-    const int whole = delayAnchor(delayed);
+    const int whole = filters::Thiran2DelayAnchor(static_cast<double>(delayed));
     double first = 0.0;
     double second = 0.0;
-    thiranCoefficients(static_cast<double>(delayed - static_cast<float>(whole)),
-                       first, second);
+    filters::Thiran2Coefficients(static_cast<double>(delayed - static_cast<float>(whole)),
+                                 first, second);
     for (int sample = length; sample <= whole + 1; ++sample)
         lineAt(sample) = history(sample);
     float* reads = frame;
@@ -10908,7 +10243,6 @@ double AculeleEngine::gaussianReleaseStep(double argument,
 {
     // For x >= 28, erfc(x) < exp(-x*x)/(x*sqrt(pi)) < 7e-343,
     // below half the smallest IEEE double subnormal; erfc(-x) rounds to 2.
-    // Retain libm for every near-edge value and other rounding modes.
     if (nearestRounding && std::numeric_limits<double>::is_iec559
         && std::numeric_limits<double>::radix == 2
         && std::numeric_limits<double>::digits == 53
@@ -10917,7 +10251,7 @@ double AculeleEngine::gaussianReleaseStep(double argument,
         if (argument >= 28.0) return 0.0;
         if (argument <= -28.0) return 1.0;
     }
-    return 0.5 * std::erfc(argument);
+    return 0.5 * math::Erfc(argument);
 }
 
 void AculeleEngine::writePickRelease(StringLoop& loop, int length, float height,
@@ -10931,12 +10265,12 @@ void AculeleEngine::writePickRelease(StringLoop& loop, int length, float height,
     double apex = static_cast<double>(p);
     const auto bridgeFraction = [] (double phase)
     {
-        phase -= exact::floor(phase);
+        phase -= math::Floor(phase);
         return phase < 0.5 ? 2.0 * phase : 2.0 * (1.0 - phase);
     };
     const auto displacementWave = [&] (double phase)
     {
-        const double wrapped = phase - exact::floor(phase);
+        const double wrapped = phase - math::Floor(phase);
         const double fraction = bridgeFraction(wrapped);
         const double triangle = fraction < apex ? fraction / apex
                                                 : (1.0 - fraction) / (1.0 - apex);
@@ -10982,7 +10316,7 @@ void AculeleEngine::writePickRelease(StringLoop& loop, int length, float height,
     };
     const auto corner = [&] (double z)
     {
-        return sigma * unitCorner(exact::abs(z) / sigma);
+        return sigma * unitCorner(math::Abs(z) / sigma);
     };
     // Query the caller's mode once per waveform; never change it. Outer
     // images whose Gaussian result is exactly saturated can avoid libm's
@@ -11002,7 +10336,7 @@ void AculeleEngine::writePickRelease(StringLoop& loop, int length, float height,
     };
     const auto images = [] (double z, const auto& kernel)
     {
-        const double wrapped = z - exact::floor(z + 0.5);
+        const double wrapped = z - math::Floor(z + 0.5);
         double sum = 0.0;
         for (int image = -2; image <= 2; ++image)
             sum += kernel(wrapped + static_cast<double>(image));
@@ -11015,7 +10349,7 @@ void AculeleEngine::writePickRelease(StringLoop& loop, int length, float height,
     };
     const auto smoothedVelocity = [&] (double phase)
     {
-        const double wrapped = phase - exact::floor(phase);
+        const double wrapped = phase - math::Floor(phase);
         double sum = 0.0;
         for (int image = -2; image <= 2; ++image)
             sum += step(wrapped - cornerA + static_cast<double>(image))
@@ -11124,7 +10458,7 @@ void AculeleEngine::writePickRelease(StringLoop& loop, int length, float height,
     const auto solvedHump = [] (double added, double cross, double velocity)
     {
         return added
-            / (exact::abs(cross) + exact::sqrt(cross * cross + added * velocity));
+            / (math::Abs(cross) + math::Sqrt(cross * cross + added * velocity));
     };
     // The share is solved on the 48 kHz grid at every host rate. The waves
     // are continuous, so the hump's height over the rest's is a property of
@@ -11161,11 +10495,11 @@ void AculeleEngine::writePickRelease(StringLoop& loop, int length, float height,
             ? static_cast<double>(referenceDelay)
             : static_cast<double>(loop.targetDelay) * 48000.0 / sampleRate_;
         const int grid = std::clamp(
-            static_cast<int>(std::round(periodAt48k)),
+            static_cast<int>(math::Round(periodAt48k)),
             8, std::min(activeDelaySamples() - 3,
                         static_cast<int>(pickReleaseDisplacement_.size())));
         const double referencePole = slipPole > 0.0
-            ? std::pow(slipPole, sampleRate_ / 48000.0) : 0.0;
+            ? math::Pow(slipPole, sampleRate_ / 48000.0) : 0.0;
         // The kink is a share of the line it is written on, which is the
         // string's period over that line's rounded length (initialisePluck);
         // the same point on the string is its own share of the 48 kHz line.
@@ -11366,7 +10700,7 @@ AculeleEngine::HandWeights AculeleEngine::handWeights() const noexcept
                 const double age = static_cast<double>(
                     sampleClock_ - std::min(finger.heldAt, sampleClock_));
                 if (age <= memory)
-                    weight = static_cast<float>(std::exp(-age / timeConstant));
+                    weight = static_cast<float>(math::Exp(-age / timeConstant));
             }
         }
         weights[static_cast<std::size_t>(string)] = weight;
@@ -11545,7 +10879,7 @@ int AculeleEngine::chooseString(int midiNote) const noexcept
         bool better = best < 0;
         if (!better && steal != bestSteal)
             better = !steal;
-        else if (!better && exact::abs(cost - bestCost) > tie)
+        else if (!better && math::Abs(cost - bestCost) > tie)
             better = cost < bestCost;
         else if (!better && open != bestOpen)
             better = open == preferOpen;
@@ -11662,7 +10996,7 @@ void AculeleEngine::noteOn(int midiNote, float velocity, int midiChannel,
                            bool upstroke) noexcept
 {
     if (!prepared_ || midiNote < 0 || midiNote > 127
-        || !exact::isfinite(velocity) || velocity <= 0.0f
+        || !math::IsFinite(velocity) || velocity <= 0.0f
         || midiChannel < 1 || midiChannel > midiChannelCount)
         return;
     if (!canSound(midiNote, midiChannel))
@@ -11682,7 +11016,7 @@ void AculeleEngine::noteOn(int midiNote, float velocity, int midiChannel,
         // One speed draw belongs to the entire stroke, including strings
         // already held from the preceding stroke (see beginStrum).
         delaySamples = std::max(0, static_cast<int>(
-            std::round(static_cast<float>(delaySamples) * strumSpeedScale_)));
+            math::Round(static_cast<float>(delaySamples) * strumSpeedScale_)));
     }
 
     // A chord still forming is a run of one channel's onsets each within the
@@ -11717,7 +11051,7 @@ void AculeleEngine::noteOn(int midiNote, float velocity, int midiChannel,
             const int fret = midiNote - voice.openMidi;
             const bool placementValid = (!controllerString || string == midiChannel - 1)
                 && (voice.harmonic == 1 ? fret >= 0 && fret <= fretCount
-                    : !controllerString && exact::abs(1200.0f * std::log2(
+                    : !controllerString && math::Abs(1200.0f * math::Log2(
                         midiFrequency(voice.openMidi) * static_cast<float>(voice.harmonic)
                         / midiFrequency(midiNote))) <= 25.0f);
             if (!placementValid)
@@ -11805,7 +11139,7 @@ bool AculeleEngine::transitionNote(int sourceMidiNote, int targetMidiNote,
 {
     if (!prepared_ || sourceMidiNote == targetMidiNote
         || targetMidiNote < 0 || targetMidiNote > 127
-        || !exact::isfinite(fingerVelocity) || fingerVelocity <= 0.0f
+        || !math::IsFinite(fingerVelocity) || fingerVelocity <= 0.0f
         || midiChannel < 1 || midiChannel > midiChannelCount)
         return false;
     const int string = heldString(sourceMidiNote, midiChannel);
@@ -11813,10 +11147,12 @@ bool AculeleEngine::transitionNote(int sourceMidiNote, int targetMidiNote,
         return false;
     auto& voice = voices_[static_cast<std::size_t>(string)];
     const int targetFret = targetMidiNote - voice.openMidi;
+    const int semitoneDistance = targetMidiNote >= sourceMidiNote
+        ? targetMidiNote - sourceMidiNote : sourceMidiNote - targetMidiNote;
     if (voice.ownerCount != 1 || voice.harmonic != 1 || !voice.attackFired
         || voice.pluckDelay != 0 || voice.repluckPending
         || targetFret < 0 || targetFret > fretCount
-        || std::abs(targetMidiNote - sourceMidiNote) > 12
+        || semitoneDistance > 12
         || voice.legatoContactTravel.active || voice.legatoContactSamples > 0)
         return false;
 
@@ -11829,14 +11165,14 @@ bool AculeleEngine::transitionNote(int sourceMidiNote, int targetMidiNote,
     const bool externalWork = hammer ? performanceRealism_.hammerWork
                                       : performanceRealism_.pullOffPluck;
     const bool pullRelease = !hammer && performanceRealism_.pullOffPluck;
-    const float contactPosition = clamp(std::exp2(-static_cast<float>(
-        std::abs(targetMidiNote - sourceMidiNote)) / 12.0f), 0.5f, 0.97f);
+    const float contactPosition = clamp(math::Exp2(-static_cast<float>(
+        semitoneDistance) / 12.0f), 0.5f, 0.97f);
     const float displacement = voice.loops[0].displacementAt(contactPosition);
     double slopeEnergy = 0.0;
     for (const auto& loop : voice.loops)
     {
         const int length = std::clamp(static_cast<int>(
-            std::round(loop.currentDelay)), 8, activeDelaySamples() - 3);
+            math::Round(loop.currentDelay)), 8, activeDelaySamples() - 3);
         float previous = loop.delay[static_cast<std::size_t>(
             wrapDelayIndex(loop.writeIndex - length))];
         for (int age = length - 1; age >= 0; --age)
@@ -11863,9 +11199,9 @@ bool AculeleEngine::transitionNote(int sourceMidiNote, int targetMidiNote,
     auto& pulse = voice.legatoContactPulse;
     std::array<float, maximumLegatoContactSamples + 1> smoothPulse {};
     pulse[0] = 0.0f;
-    const double high = 1.0 - std::exp(-2.0 * piDouble
+    const double high = 1.0 - math::Exp(-2.0 * piDouble
         * std::min(5000.0, 0.4 * sampleRate_) / sampleRate_);
-    const double low = 1.0 - std::exp(-2.0 * piDouble * 900.0 / sampleRate_);
+    const double low = 1.0 - math::Exp(-2.0 * piDouble * 900.0 / sampleRate_);
     double highState = 0.0, lowState = 0.0;
     double smoothNorm = 0.0, cross = 0.0;
     double previousSmooth = 0.0, previousNoise = 0.0;
@@ -11878,8 +11214,8 @@ bool AculeleEngine::transitionNote(int sourceMidiNote, int targetMidiNote,
         const double phase = pullRelease
             ? piDouble * (time < 2.0 / 3.0 ? 0.75 * time : 1.5 * time - 0.5)
             : piDouble * age / voice.legatoContactSamples;
-        smoothPulse[static_cast<std::size_t>(age)] = age == voice.legatoContactSamples ? 0.0f
-            : static_cast<float>(std::sin(phase) * std::sin(phase));
+        const double s = age == voice.legatoContactSamples ? 0.0 : math::Sin(phase);
+        smoothPulse[static_cast<std::size_t>(age)] = static_cast<float>(s * s);
         const double smooth = smoothPulse[static_cast<std::size_t>(age)];
         const double white = xorshiftNoise(voice.legatoFrictionState);
         highState += high * (white - highState);
@@ -11904,11 +11240,11 @@ bool AculeleEngine::transitionNote(int sourceMidiNote, int targetMidiNote,
         noiseNorm += difference * difference;
         previousNoise = noise;
     }
-    const double distance = std::sqrt(std::abs(targetMidiNote - sourceMidiNote) / 12.0);
+    const double distance = math::Sqrt(semitoneDistance / 12.0);
     // Every ukulele string is plain: the plain strings' share.
     static_cast<void>(string);
     const double frictionShare = 0.05 * (0.5 + 0.5 * distance);
-    const double frictionGain = noiseNorm > 0.0 ? std::sqrt(
+    const double frictionGain = noiseNorm > 0.0 ? math::Sqrt(
         frictionShare * smoothNorm / ((1.0 - frictionShare) * noiseNorm)) : 0.0;
     double norm = 0.0, previous = 0.0;
     for (int age = 1; age <= voice.legatoContactSamples; ++age)
@@ -11953,10 +11289,10 @@ bool AculeleEngine::transitionNote(int sourceMidiNote, int targetMidiNote,
     }
     // Preserve the old calculation exactly when the independent switch is off.
     const float amplitude = externalWork
-        ? static_cast<float>(std::sqrt((0.02 * velocity * velocity * slopeEnergy
+        ? static_cast<float>(math::Sqrt((0.02 * velocity * velocity * slopeEnergy
                                        + work) / norm))
         : slopeEnergy > 0.0 && norm > 0.0
-            ? static_cast<float>(std::sqrt(0.02 * velocity * velocity
+            ? static_cast<float>(math::Sqrt(0.02 * velocity * velocity
                                            * slopeEnergy / norm)) : 0.0f;
     voice.legatoContactAmplitude = externalWork ? (hammer ? -amplitude : amplitude)
         : (hammer ? -1.0f : 1.0f) * (displacement < 0.0f ? -amplitude : amplitude);
@@ -12011,9 +11347,9 @@ void AculeleEngine::startNote(int string, int harmonic, int midiNote,
         || voice.legatoContactTravel.active || voice.legatoContactSamples > 0
         || voice.repluckArrivals.remaining > 0
         || (voice.loops[0].gestureContact.active
-            && exact::abs(voice.loops[0].gestureContact.memory) > 1.0e-12f)
+            && math::Abs(voice.loops[0].gestureContact.memory) > 1.0e-12f)
         || (voice.loops[1].gestureContact.active
-            && exact::abs(voice.loops[1].gestureContact.memory) > 1.0e-12f);
+            && math::Abs(voice.loops[1].gestureContact.memory) > 1.0e-12f);
     voice.repluckContactPending = retainedWave && voice.played && voice.attackFired
         && harmonic == 1 && voice.harmonic == 1 && voice.midiNote == midiNote
         && voice.midiChannel == midiChannel;
@@ -12140,7 +11476,7 @@ bool AculeleEngine::betterShape(const ShapeScore& candidate,
         return candidate.impossible < incumbent.impossible;
     if (candidate.moves != incumbent.moves)
         return candidate.moves < incumbent.moves;
-    if (exact::abs(candidate.cost - incumbent.cost) > tie)
+    if (math::Abs(candidate.cost - incumbent.cost) > tie)
         return candidate.cost < incumbent.cost;
     if (candidate.misses != incumbent.misses)
         return candidate.misses < incumbent.misses;
@@ -12633,8 +11969,8 @@ int AculeleEngine::strumDelaySamples(int stringRank, float velocity,
     // power, from the six-string stroke's.
     if (performanceRealism_.strokeSpanLaw && strokeGaps > 0
         && strokeGaps < stringCount - 1)
-        delay *= std::pow(static_cast<float>(stringCount - 1)
-                          / static_cast<float>(strokeGaps), 0.36f);
+        delay *= static_cast<float>(math::Pow(static_cast<double>(stringCount - 1)
+                                              / static_cast<double>(strokeGaps), 0.36));
     return static_cast<int>(delay + 0.5f);
 }
 
@@ -12659,7 +11995,7 @@ int AculeleEngine::fingerChordOffsetSamples(int rankFromTop, int count) noexcept
     const auto rank = static_cast<std::size_t>(std::clamp(rankFromTop, 0, four ? 3 : 2));
     const float lagMs = (four ? fourStrings[rank] : threeStrings[rank])
         + jitterHalfWidthMs * xorshiftNoise(fingerChordRandomState_);
-    return static_cast<int>(std::lround(0.001 * static_cast<double>(lagMs) * sampleRate_));
+    return static_cast<int>(math::Lround(0.001 * static_cast<double>(lagMs) * sampleRate_));
 }
 
 int AculeleEngine::fingerPairSeparationSamples() noexcept
@@ -12669,7 +12005,7 @@ int AculeleEngine::fingerPairSeparationSamples() noexcept
     // A signed uniform ±22.312 ms gives 11.156, 5.578/16.734 and 8.96%.
     // Mapping a simultaneous MIDI pair to this corpus mixture is authored;
     // it cannot identify whether a recorded pair was meant as a pinch.
-    return static_cast<int>(std::lround(0.022312 * sampleRate_
+    return static_cast<int>(math::Lround(0.022312 * sampleRate_
         * xorshiftNoise(fingerPairRandomState_)));
 }
 
@@ -12716,7 +12052,7 @@ void AculeleEngine::muteStroke(int string, int delaySamples, float velocity,
     if (!prepared_ || !performanceRealism_.mutedStrings
         || string < 0 || string >= stringCount
         || midiChannel < 1 || midiChannel > midiChannelCount
-        || !exact::isfinite(velocity) || velocity <= 0.0f)
+        || !math::IsFinite(velocity) || velocity <= 0.0f)
         return;
     unsigned liveOwners = 0u;
     if (performanceRealism_.heldShapeMute)
@@ -12747,9 +12083,9 @@ void AculeleEngine::muteStroke(int string, int delaySamples, float velocity,
         || voice.legatoContactTravel.active || voice.legatoContactSamples > 0
         || voice.repluckArrivals.remaining > 0
         || (voice.loops[0].gestureContact.active
-            && exact::abs(voice.loops[0].gestureContact.memory) > 1.0e-12f)
+            && math::Abs(voice.loops[0].gestureContact.memory) > 1.0e-12f)
         || (voice.loops[1].gestureContact.active
-            && exact::abs(voice.loops[1].gestureContact.memory) > 1.0e-12f);
+            && math::Abs(voice.loops[1].gestureContact.memory) > 1.0e-12f);
     if (retainedWave)
         captureTail(voice);
     for (auto& loop : voice.loops)
@@ -12791,7 +12127,7 @@ void AculeleEngine::muteStroke(int string, int delaySamples, float velocity,
     beginMutedStroke(voice);
     // The pick reaches it at its place in the stroke, at the stroke's own
     // speed draw, as noteOn times the chord's strings.
-    const int delay = std::max(0, static_cast<int>(std::round(static_cast<float>(
+    const int delay = std::max(0, static_cast<int>(math::Round(static_cast<float>(
         std::clamp(delaySamples, 0, static_cast<int>(10.0 * sampleRate_)))
         * strumSpeedScale_)));
     if (delay > 0)
@@ -12866,7 +12202,7 @@ void AculeleEngine::fillStroke(int string, int midiNote, int delaySamples,
     if (!prepared_ || !performanceRealism_.chordFill
         || string < 0 || string >= stringCount
         || midiChannel < 1 || midiChannel > midiChannelCount
-        || !exact::isfinite(velocity) || velocity <= 0.0f)
+        || !math::IsFinite(velocity) || velocity <= 0.0f)
         return;
     auto& voice = voices_[static_cast<std::size_t>(string)];
     const int fret = midiNote - voice.openMidi;
@@ -12887,7 +12223,7 @@ void AculeleEngine::fillStroke(int string, int midiNote, int delaySamples,
     if (liveOwners == 0u)
         return;
     // Timed as noteOn times a strum member: the stroke's own speed draw.
-    const int delay = std::max(0, static_cast<int>(std::round(static_cast<float>(
+    const int delay = std::max(0, static_cast<int>(math::Round(static_cast<float>(
         std::clamp(delaySamples, 0, static_cast<int>(10.0 * sampleRate_)))
         * strumSpeedScale_)));
     startNote(string, 1, midiNote, velocity, midiChannel, delay, true, nullptr, 1.0f);
@@ -12960,7 +12296,7 @@ void AculeleEngine::releaseKey(int midiNote, int midiChannel,
     if (--candidate.ownerCount > 0)
         return;
     candidate.ownerCount = 0;
-    const float keyUpVelocity = exact::isfinite(releaseVelocity)
+    const float keyUpVelocity = math::IsFinite(releaseVelocity)
         ? std::min(releaseVelocity, 1.0f) : -1.0f;
     releaseHeldShapeOwner(candidateIndex, sustainGiven, sustained, keyUpVelocity,
                           immediateRelease);
@@ -13077,12 +12413,12 @@ void AculeleEngine::setPitchBend(float semitones, int midiChannel) noexcept
     if (midiChannel < 1 || midiChannel > midiChannelCount)
         return;
     pitchBendSemitones_[static_cast<std::size_t>(midiChannel - 1)]
-        = clamp(exact::isfinite(semitones) ? semitones : 0.0f, -96.0f, 96.0f);
+        = clamp(math::IsFinite(semitones) ? semitones : 0.0f, -96.0f, 96.0f);
 }
 
 void AculeleEngine::setVibrato(float amount) noexcept
 {
-    vibrato_ = clamp(exact::isfinite(amount) ? amount : 0.0f, 0.0f, 1.0f);
+    vibrato_ = clamp(math::IsFinite(amount) ? amount : 0.0f, 0.0f, 1.0f);
 }
 
 void AculeleEngine::setMpeTimbre(float value, int midiChannel) noexcept
@@ -13090,7 +12426,7 @@ void AculeleEngine::setMpeTimbre(float value, int midiChannel) noexcept
     if (midiChannel < 1 || midiChannel > midiChannelCount)
         return;
     mpeTimbre_[static_cast<std::size_t>(midiChannel - 1)]
-        = exact::isfinite(value) && value >= 0.0f
+        = math::IsFinite(value) && value >= 0.0f
             ? clamp(value, 0.0f, 1.0f) : -1.0f;
 }
 
@@ -13099,7 +12435,7 @@ void AculeleEngine::setMpePressure(float value, int midiChannel) noexcept
     if (midiChannel < 1 || midiChannel > midiChannelCount)
         return;
     mpePressure_[static_cast<std::size_t>(midiChannel - 1)]
-        = exact::isfinite(value) && value >= 0.0f
+        = math::IsFinite(value) && value >= 0.0f
             ? clamp(value, 0.0f, 1.0f) : -1.0f;
 }
 
@@ -13266,7 +12602,7 @@ void AculeleEngine::playHandGesture(HandGesture gesture, float velocity, int mid
 
 void AculeleEngine::setPalmMutePressure(float pressure) noexcept
 {
-    targetPalmMute_ = exact::isfinite(pressure)
+    targetPalmMute_ = math::IsFinite(pressure)
         ? clamp(pressure, 0.0f, 1.0f) : 0.0f;
 }
 
@@ -13346,14 +12682,14 @@ void AculeleEngine::ContactTravel::reset(float directDelay,
         // residual delay >=1.1. Very short causal paths need first order.
         if (delay >= 1.1)
         {
-            tap.whole = delayAnchor(delay);
+            tap.whole = filters::Thiran2DelayAnchor(delay);
             tap.order = 2;
-            thiranCoefficients(delay - tap.whole, tap.a1, tap.a2);
+            filters::Thiran2Coefficients(delay - tap.whole, tap.a1, tap.a2);
         }
         else if (delay > 1.0e-8)
         {
             tap.order = 1;
-            tap.a1 = (1.0 - delay) / (1.0 + delay);
+            tap.a1 = filters::Thiran1Coefficient(delay);
         }
         historyLength = std::max(historyLength, tap.whole + tap.order + 1);
     }
@@ -13400,8 +12736,8 @@ std::array<float, 2> AculeleEngine::ContactTravel::process(float source) noexcep
         constexpr double silent = 0.25 * std::numeric_limits<float>::denorm_min();
         bool silentState = true;
         for (const auto& tap : taps)
-            silentState = silentState && exact::abs(tap.y1) <= silent
-                                      && exact::abs(tap.y2) <= silent;
+            silentState = silentState && math::Abs(tap.y1) <= silent
+                                      && math::Abs(tap.y2) <= silent;
         if (silentState)
             active = false;
     }
@@ -13413,7 +12749,7 @@ bool AculeleEngine::ContactTravel::fractionalQuiet(double bound) const noexcept
     if (historyRemaining != 0)
         return false;
     for (const auto& tap : taps)
-        if (!(exact::abs(tap.y1) <= bound && exact::abs(tap.y2) <= bound))
+        if (!(math::Abs(tap.y1) <= bound && math::Abs(tap.y2) <= bound))
             return false;
     return true;
 }
@@ -13501,7 +12837,7 @@ void AculeleEngine::startReleaseNoise(Voice& voice, bool fretSide) noexcept
     // force going about as the lift's speed to the 3/4.
     constexpr float nominalRelease = 64.0f / 127.0f;
     const float firmness = rv >= 0.0f && rv != nominalRelease
-        ? clamp(std::pow(std::max(rv, 0.02f) / nominalRelease, 0.75f),
+        ? clamp(static_cast<float>(math::Pow(std::max(rv, 0.02f) / nominalRelease, 0.75)),
                 0.35f, 1.7f)
         : 1.0f;
     const bool pick = parameters_.picking == PickingTechnique::Pick;
@@ -13533,10 +12869,10 @@ void AculeleEngine::startReleaseNoise(Voice& voice, bool fretSide) noexcept
     float fallSeconds = blend(pick ? 0.018f : 0.014f, 0.010f);
     float touchLevel = blend(pick ? 0.6f : 0.25f, 1.0f);
     position = clamp(position, 0.02f, 0.98f);
-    corner = clamp(corner * (1.0f + 0.15f * cornerDraw) * std::sqrt(firmness),
+    corner = clamp(corner * (1.0f + 0.15f * cornerDraw) * math::Sqrt(firmness),
                    100.0f, 0.2f * rate);
     fallSeconds *= 1.0f + 0.2f * draw();
-    touchLevel *= std::pow(10.0f, 1.5f * draw() / 20.0f);
+    touchLevel *= static_cast<float>(math::DecibelsToGain(1.5 * static_cast<double>(draw())));
     // Acustra's brush level and fall draw here and next; their draws stay so
     // every later draw is where it was, and the fall still sets how long
     // the touch runs (releaseNoiseSamples).
@@ -13560,12 +12896,12 @@ void AculeleEngine::startReleaseNoise(Voice& voice, bool fretSide) noexcept
     const auto envelope = [rate] (float riseSeconds, float fallTime,
                                   float& riseDecay, float& fallDecay)
     {
-        riseDecay = std::exp(-1.0f / (riseSeconds * rate));
-        fallDecay = std::exp(-1.0f / (fallTime * rate));
-        const float peakTime = std::log(fallTime / riseSeconds)
+        riseDecay = math::Exp(-1.0f / (riseSeconds * rate));
+        fallDecay = math::Exp(-1.0f / (fallTime * rate));
+        const float peakTime = math::Log(fallTime / riseSeconds)
             * riseSeconds * fallTime / (fallTime - riseSeconds);
-        return 1.0f / (std::exp(-peakTime / fallTime)
-                       - std::exp(-peakTime / riseSeconds));
+        return 1.0f / (math::Exp(-peakTime / fallTime)
+                       - math::Exp(-peakTime / riseSeconds));
     };
     const float touchPeak = envelope(0.0015f, fallSeconds,
         voice.releaseNoiseRiseDecay, voice.releaseNoiseFallDecay);
@@ -13573,20 +12909,20 @@ void AculeleEngine::startReleaseNoise(Voice& voice, bool fretSide) noexcept
     // The touch is white under two one-pole stages at the skin's corner,
     // scaled to unit RMS for the uniform draw (variance 1/3): the pair's
     // impulse response a^2 (n + 1) r^n has energy a^4 (1 + r^2)/(1 - r^2)^3.
-    const double a = 1.0 - std::exp(-2.0 * static_cast<double>(pi)
+    const double a = 1.0 - math::Exp(-2.0 * static_cast<double>(pi)
         * static_cast<double>(corner) / static_cast<double>(rate));
     const double r = 1.0 - a;
     const double pairEnergy = a * a * a * a * (1.0 + r * r)
         / ((1.0 - r * r) * (1.0 - r * r) * (1.0 - r * r));
     const float touchGain = static_cast<float>(
-        1.0 / std::sqrt(pairEnergy / 3.0));
+        1.0 / math::Sqrt(pairEnergy / 3.0));
     voice.releaseNoiseCoefficient = static_cast<float>(a);
     voice.releaseNoiseTouch = touchRms * touchGain * touchPeak;
     voice.releaseNoiseFall = voice.releaseNoiseRise = 1.0f;
     // What a period's worth of force does is the string's own motion; the
     // launched displacement leaks at the fundamental (or half the corner),
     // which keeps it bounded.
-    const double low = 1.0 - std::exp(-2.0 * static_cast<double>(pi)
+    const double low = 1.0 - math::Exp(-2.0 * static_cast<double>(pi)
         * static_cast<double>(std::min(fundamental, 0.5f * corner))
         / static_cast<double>(rate));
     voice.releaseNoiseLeak = static_cast<float>(1.0 - low);
@@ -13594,7 +12930,7 @@ void AculeleEngine::startReleaseNoise(Voice& voice, bool fretSide) noexcept
     // ring-down. A touch still running from an earlier key-up is replaced:
     // its stages carry on from where they are, so nothing steps.
     const float longest = std::max(fallSeconds, brushFall);
-    voice.releaseNoiseSamples = static_cast<int>(std::ceil(
+    voice.releaseNoiseSamples = static_cast<int>(math::Ceil(
         12.0f * longest * rate + 24.0f / static_cast<float>(a)
         + 12.0f / static_cast<float>(low)));
     // A finger presses down on the string, so mostly normal to the top,
@@ -13614,7 +12950,7 @@ void AculeleEngine::queueReleaseNoisePaths(Voice& voice,
     for (std::size_t i = 0; i < paths.size(); ++i)
     {
         const float local = i == 0 ? paths[i] : -paths[i];
-        if (exact::abs(local) < 1.0e-30f)
+        if (math::Abs(local) < 1.0e-30f)
             continue;
         voice.repluckArrivals.add(offset + voice.releaseNoiseTravel.taps[i].whole,
             voice.releaseNoiseNormal * local, voice.releaseNoiseParallel * local);
@@ -13675,7 +13011,7 @@ void AculeleEngine::planShiftArrival(Voice& voice, const HandFinger& previous,
     if (!previousKeyDown
         && static_cast<double>(sampleClock_ - previous.heldAt) > liftedSeconds * sampleRate_)
         return;
-    voice.fretMotion.arrivalFrom = voice.speakingLengthMetres * std::exp2(
+    voice.fretMotion.arrivalFrom = voice.speakingLengthMetres * math::Exp2(
         static_cast<double>(voice.fret - previous.fret) / 12.0);
 }
 
@@ -13693,21 +13029,21 @@ void AculeleEngine::startShiftArrival(Voice& voice) noexcept
     // silences it, so the hand's later draws do not depend on that control.
     auto& state = voice.fretGestureState;
     motion.gesture = shiftPressureGain(state);
-    const double pace = std::exp2(0.5 * static_cast<double>(xorshiftNoise(state)));
+    const double pace = math::Exp2(0.5 * static_cast<double>(xorshiftNoise(state)));
     const double settle = arrivalSeconds
-        * std::exp2(0.5 * static_cast<double>(xorshiftNoise(state)));
+        * math::Exp2(0.5 * static_cast<double>(xorshiftNoise(state)));
     motion.wobble = 0.0f;
     if (!(targetParameters_.releaseNoise > 0.0f))
         return;
     const double target = voice.speakingLengthMetres;
-    const double distance = exact::abs(from - target);
+    const double distance = math::Abs(from - target);
     const double speed = std::clamp(pace * distance / shiftSeconds, 0.15, 1.2);
     // An exponential approach covers speed * time constant before it rests.
     const double travel = std::min(distance, speed * settle);
     motion.length = target + (from > target ? travel : -travel);
     motion.arriving = true;
     motion.arrivalCoefficient = static_cast<float>(
-        1.0 - std::exp(-1.0 / (settle * sampleRate_)));
+        1.0 - math::Exp(-1.0 / (settle * sampleRate_)));
 }
 
 void AculeleEngine::anticipateNoteOn(int midiNote, int midiChannel, int samplesAhead,
@@ -13776,7 +13112,7 @@ void AculeleEngine::anticipateNoteOn(int midiNote, int midiChannel, int samplesA
     anticipation.fret = fret;
     anticipation.pluckSample = sampleClock_ + static_cast<std::uint64_t>(samplesAhead);
     const auto window = static_cast<std::uint64_t>(
-        std::lround(fingerLookaheadSeconds * sampleRate_));
+        math::Lround(fingerLookaheadSeconds * sampleRate_));
     anticipation.decideSample = anticipation.pluckSample
         - std::min(window, static_cast<std::uint64_t>(samplesAhead));
     anticipation.liftNote = liftNote[index];
@@ -13830,9 +13166,9 @@ void AculeleEngine::advanceAnticipation(Voice& voice, int stringIndex) noexcept
             return;
         }
         const double scale = voice.speakingLengthMetres
-            * std::exp2(static_cast<double>(voice.fret) / 12.0);
-        const double from = scale * std::exp2(-static_cast<double>(finger.fret) / 12.0);
-        const double to = scale * std::exp2(-static_cast<double>(anticipation.fret) / 12.0);
+            * math::Exp2(static_cast<double>(voice.fret) / 12.0);
+        const double from = scale * math::Exp2(-static_cast<double>(finger.fret) / 12.0);
+        const double to = scale * math::Exp2(-static_cast<double>(anticipation.fret) / 12.0);
         const double available = static_cast<double>(
             anticipation.pluckSample - sampleClock_) / sampleRate_;
         // This shift's own pressure and pace, and where along its path the
@@ -13843,12 +13179,12 @@ void AculeleEngine::advanceAnticipation(Voice& voice, int stringIndex) noexcept
         const double pace = 0.775 + 0.225 * static_cast<double>(xorshiftNoise(state));
         const double touch = 0.3 + 0.3 * static_cast<double>(xorshiftNoise(state));
         const double longest = std::min(shiftSeconds, available) * pace;
-        const double distance = exact::abs(from - to);
+        const double distance = math::Abs(from - to);
         const double speed = std::clamp(distance / longest, 0.15, 1.2);
         const double duration = std::min(longest, distance / speed);
         const double travel = std::min(distance, speed * duration);
         const auto samples = std::max<std::uint64_t>(1u, static_cast<std::uint64_t>(
-            std::lround(duration * sampleRate_)));
+            math::Lround(duration * sampleRate_)));
         anticipation.from = to + (from > to ? travel : -travel);
         anticipation.to = to;
         anticipation.position = anticipation.from;
@@ -13918,7 +13254,7 @@ void AculeleEngine::renderFretMotion(Voice& voice, int stringIndex) noexcept
         motion.length = touching
             ? previous + glide * (target - previous)
             : (motion.remaining > 0 ? previous : target);
-        if (touching && exact::abs(target - motion.length) < 1.0e-10)
+        if (touching && math::Abs(target - motion.length) < 1.0e-10)
         {
             motion.length = target;
             motion.arriving = false;
@@ -13938,7 +13274,7 @@ void AculeleEngine::renderFretMotion(Voice& voice, int stringIndex) noexcept
         motion.remaining = 0;
         return;
     }
-    const float speed = exact::abs(motion.speed);
+    const float speed = math::Abs(motion.speed);
     const float contact = touching
         ? frettingContactWeight(static_cast<float>(motion.length), voice.harmonic)
         : 0.0f;
@@ -13990,7 +13326,7 @@ void AculeleEngine::renderFretMotion(Voice& voice, int stringIndex) noexcept
             const float rate = twoPi * shiftWanderHz * inverseSampleRate_;
             const float pole = rate / (1.0f + rate);
             motion.wobble += pole * (xorshiftNoise(voice.fretWanderState) - motion.wobble);
-            const float spread = exact::sqrt(pole / (3.0f * (2.0f - pole)));
+            const float spread = math::Sqrt(pole / (3.0f * (2.0f - pole)));
             const float wander = clamp(motion.wobble / spread, -3.0f, 3.0f);
             shift = motion.gesture * unitPowerGain(shiftWanderSpreadDb, wander);
         }
@@ -13998,7 +13334,7 @@ void AculeleEngine::renderFretMotion(Voice& voice, int stringIndex) noexcept
             * smoothShare
             * voice.peakLevel * (amount / 0.5f)
             * contact * speedLevel;
-        motion.forceGain = rms * static_cast<float>(exact::sqrt(3.0 / energy));
+        motion.forceGain = rms * static_cast<float>(math::Sqrt(3.0 / energy));
         const float leakFrequency = clamp(voice.pitchGeometry.value.lossDesignFrequency, 20.0f, 500.0f);
         motion.leak = 1.0f / (1.0f + twoPi * leakFrequency * inverseSampleRate_);
         motion.remaining = static_cast<int>(0.12 * sampleRate_);
@@ -14318,10 +13654,10 @@ ACULELE_NOINLINE void AculeleEngine::designStringAxialForce(Voice& voice, int st
               * tunedMidiFrequency(voice.openMidi);
     const float excursion = physicalCalibration_.steelDisplacementScaleMetres;
     const float loss = voice.axialLossFactor;
-    const auto lengthBits = exact::bits(length);
-    const auto tensionBits = exact::bits(tension);
-    const auto scaleBits = exact::bits(excursion);
-    const auto lossBits = exact::bits(loss);
+    const auto lengthBits = math::BitsOf(length);
+    const auto tensionBits = math::BitsOf(tension);
+    const auto scaleBits = math::BitsOf(excursion);
+    const auto lossBits = math::BitsOf(loss);
     if (axial.designed && axial.lengthBits == lengthBits
         && axial.tensionBits == tensionBits && axial.scaleBits == scaleBits
         && axial.lossBits == lossBits)
@@ -14344,7 +13680,7 @@ ACULELE_NOINLINE void AculeleEngine::designStringAxialForce(Voice& voice, int st
         stringLinearMass(stringConstruction(parameters_, stringIndex)));
     const double rigidity = static_cast<double>(
         stringAxialRigidity(parameters_, stringIndex, voice.openMidi));
-    const double speed = std::sqrt(rigidity / linearMass);
+    const double speed = math::Sqrt(rigidity / linearMass);
     const double fundamental = speed / (2.0 * static_cast<double>(length));
     const double beta = 0.5 * (rigidity - static_cast<double>(tension));
     const double rate = sampleRate_;
@@ -14352,7 +13688,7 @@ ACULELE_NOINLINE void AculeleEngine::designStringAxialForce(Voice& voice, int st
     // Spatial Nyquist cell step for `cutoff` along the transverse delay line
     // (Docs/decisions.md 2026-11-14); temporal evaluation stays at the full
     // host rate so the quadratic source introduces no reduced-rate fold-back.
-    axial.stride = std::max(1, static_cast<int>(std::floor(rate / (2.0 * cutoff))));
+    axial.stride = std::max(1, static_cast<int>(math::Floor(rate / (2.0 * cutoff))));
     // Preserve the existing physical/numerical output bandwidth: twice the
     // source's spatial cutoff accommodates its sum tones. The source and
     // longitudinal ring now both run at the host rate; this filter is no
@@ -14361,12 +13697,14 @@ ACULELE_NOINLINE void AculeleEngine::designStringAxialForce(Voice& voice, int st
     if (axial.banded)
     {
         const double omega = 2.0 * piDouble * 2.0 * cutoff / rate;
-        const double cosine = std::cos(omega);
+        double sine = 0.0;
+        double cosine = 1.0;
+        math::SinCos(omega, sine, cosine);
         constexpr double quality[] { 0.50979557910415918, 0.60134488693504529,
                                      0.89997622313641570, 2.5629154477415059 };
         for (std::size_t section = 0; section < axial.band.size(); ++section)
         {
-            const double alpha = std::sin(omega) / (2.0 * quality[section]);
+            const double alpha = sine / (2.0 * quality[section]);
             const double norm = 1.0 / (1.0 + alpha);
             const double edge = 0.5 * (1.0 - cosine) * norm;
             axial.band[section] = { static_cast<float>(edge),
@@ -14397,7 +13735,7 @@ ACULELE_NOINLINE void AculeleEngine::designStringAxialForce(Voice& voice, int st
         // slow drift taken out at the first mode's decay rate.
         axial.stretchScale = static_cast<float>(beta / (2.0 * static_cast<double>(length))
             * perStretch);
-        axial.lossPole = static_cast<float>(std::exp(-piDouble * eta * fundamental / rate));
+        axial.lossPole = static_cast<float>(math::Exp(-piDouble * eta * fundamental / rate));
         axial.lossGain = 0.0f;
         return;
     }
@@ -14407,32 +13745,32 @@ ACULELE_NOINLINE void AculeleEngine::designStringAxialForce(Voice& voice, int st
     // |H|^2 = r_m at omega_m = 2 pi m f1 / fs. Its roots are reciprocal, so
     // the smaller is inside the unit circle.
     const double omega = 2.0 * piDouble * fundamental / rate;
-    const double r1 = std::exp(-2.0 * piDouble * eta);
-    const double r2 = std::exp(-4.0 * piDouble * eta);
+    const double r1 = math::Exp(-2.0 * piDouble * eta);
+    const double r2 = math::Exp(-4.0 * piDouble * eta);
+    const double c1 = math::Cos(omega);
     double pole = 0.0;
     if (2.0 * omega < piDouble && r1 > r2)
     {
-        const double c1 = std::cos(omega);
-        const double c2 = std::cos(2.0 * omega);
+        const double c2 = math::Cos(2.0 * omega);
         const double p = r1 * c1 - r2 * c2;
         const double q = r1 - r2;
         const double discriminant = p * p - q * q;
         if (discriminant > 0.0)
-            pole = (p - std::sqrt(discriminant)) / q;
-        if (!(exact::abs(pole) < 1.0))
+            pole = (p - math::Sqrt(discriminant)) / q;
+        if (!(math::Abs(pole) < 1.0))
             pole = 0.0;
     }
-    double gain = std::sqrt(r1 * (1.0 - 2.0 * pole * std::cos(omega) + pole * pole));
+    double gain = math::Sqrt(r1 * (1.0 - 2.0 * pole * c1 + pole * pole));
     // Its peak, b / (1 - |a|), must stay under one, or the ring gains on
     // every round trip. With the polymers' loss angle (eta about 0.04) the
     // two-mode fit passes one once the first mode is over about 10.9 kHz: a
     // soprano's nylon from its 17th fret, which burst to full scale and
     // silenced the voice. Such a fit takes the pole-free loss a second mode
     // past Nyquist gets: the first mode's exactly, flat above it.
-    if (!(gain < 1.0 - exact::abs(pole)))
+    if (!(gain < 1.0 - math::Abs(pole)))
     {
         pole = 0.0;
-        gain = std::sqrt(r1);
+        gain = math::Sqrt(r1);
     }
     axial.lossPole = static_cast<float>(pole);
     axial.lossGain = static_cast<float>(gain);
@@ -14442,27 +13780,29 @@ ACULELE_NOINLINE void AculeleEngine::designStringAxialForce(Voice& voice, int st
     // the exact phase there.
     const auto phaseDelay = [omega] (double real, double imaginary)
     {
-        return -std::atan2(imaginary, real) / omega;
+        return -math::Atan2(imaginary, real) / omega;
     };
-    const double lossDelay = -phaseDelay(1.0 - pole * std::cos(omega),
-                                         pole * std::sin(omega));
+    const double lossDelay = -phaseDelay(1.0 - pole * math::Cos(omega),
+                                         pole * math::Sin(omega));
     const double target = std::clamp(roundTrip - lossDelay, 1.5,
         static_cast<double>(Voice::StringAxialForce::ringSize - 3));
-    const int whole = std::max(1, static_cast<int>(std::floor(target - 0.5)));
+    const int whole = std::max(1, static_cast<int>(math::Floor(target - 0.5)));
     double fraction = target - static_cast<double>(whole);
+    double sinOmega = 0.0, cosOmega = 1.0;
+    math::SinCos(omega, sinOmega, cosOmega);
     for (int iteration = 0; iteration < 4; ++iteration)
     {
-        const double a = (1.0 - fraction) / (1.0 + fraction);
+        const double a = filters::Thiran1Coefficient(fraction);
         // A(e^jw) = (a + e^-jw) / (1 + a e^-jw).
-        const double numeratorPhase = std::atan2(-std::sin(omega), a + std::cos(omega));
-        const double denominatorPhase = std::atan2(-a * std::sin(omega),
-                                                   1.0 + a * std::cos(omega));
+        const double numeratorPhase = math::Atan2(-sinOmega, a + cosOmega);
+        const double denominatorPhase = math::Atan2(-a * sinOmega,
+                                                    1.0 + a * cosOmega);
         const double allpassDelay = -(numeratorPhase - denominatorPhase) / omega;
         fraction = std::clamp(fraction + (target - static_cast<double>(whole)
                                           - allpassDelay), 0.25, 1.75);
     }
     axial.ringDelay = whole;
-    axial.thiran = static_cast<float>((1.0 - fraction) / (1.0 + fraction));
+    axial.thiran = static_cast<float>(filters::Thiran1Coefficient(fraction));
 }
 
 float AculeleEngine::renderStringAxialForce(Voice& voice, int stringIndex) noexcept
@@ -14491,10 +13831,10 @@ float AculeleEngine::renderStringAxialForce(Voice& voice, int stringIndex) noexc
         else if (axial.countdown <= 0)
         {
             if (!axial.designed || !(voice.tensionNewtons > 0.0f)
-                || axial.lengthBits != exact::bits(std::max(voice.speakingLengthMetres, 0.05f))
-                || axial.tensionBits != exact::bits(voice.tensionNewtons)
-                || axial.scaleBits != exact::bits(physicalCalibration_.steelDisplacementScaleMetres)
-                || axial.lossBits != exact::bits(voice.axialLossFactor))
+                || axial.lengthBits != math::BitsOf(std::max(voice.speakingLengthMetres, 0.05f))
+                || axial.tensionBits != math::BitsOf(voice.tensionNewtons)
+                || axial.scaleBits != math::BitsOf(physicalCalibration_.steelDisplacementScaleMetres)
+                || axial.lossBits != math::BitsOf(voice.axialLossFactor))
                 designStringAxialForce(voice, stringIndex);
             double stretch = 0.0;
             for (std::size_t loopIndex = 0; loopIndex < voice.loops.size(); ++loopIndex)
@@ -14534,13 +13874,13 @@ float AculeleEngine::renderStringAxialForce(Voice& voice, int stringIndex) noexc
                 // note's period stays put, and with it the cells' layout and
                 // its five divisions, made again only when an input changes.
                 auto& layout = axial.cells[loopIndex];
-                if (layout.periodBits != exact::bits(period)
-                    || layout.roundTripBits != exact::bits(axial.roundTrip)
+                if (layout.periodBits != math::BitsOf(period)
+                    || layout.roundTripBits != math::BitsOf(axial.roundTrip)
                     || layout.stride != stride
                     || layout.axialWaves != performanceRealism_.axialWaves)
                 {
-                    layout.periodBits = exact::bits(period);
-                    layout.roundTripBits = exact::bits(axial.roundTrip);
+                    layout.periodBits = math::BitsOf(period);
+                    layout.roundTripBits = math::BitsOf(axial.roundTrip);
                     layout.stride = stride;
                     layout.axialWaves = performanceRealism_.axialWaves;
                     // The axial round trip is a seventh to a twelfth of the
@@ -14618,9 +13958,9 @@ float AculeleEngine::renderStringAxialForce(Voice& voice, int stringIndex) noexc
                 stretch += static_cast<double>(period) * static_cast<double>(sum);
             }
             stretch *= static_cast<double>(axial.stretchScale);
-            if (axial.rereference || !exact::isfinite(stretch))
+            if (axial.rereference || !math::IsFinite(stretch))
             {
-                axial.lastStretch = exact::isfinite(stretch) ? stretch : 0.0;
+                axial.lastStretch = math::IsFinite(stretch) ? stretch : 0.0;
                 axial.rereference = false;
             }
             axial.increment = static_cast<float>(stretch - axial.lastStretch);
@@ -14644,7 +13984,7 @@ float AculeleEngine::renderStringAxialForce(Voice& voice, int stringIndex) noexc
     // (Docs/benchmarks/cpu-2026-11-09.md).
     const auto floored = [] (float value)
     {
-        return (exact::bits(value) & 0x7fffffffu) < 0x0da24260u ? 0.0f : value;
+        return (math::BitsOf(value) & 0x7fffffffu) < 0x0da24260u ? 0.0f : value;
     };
     if (performanceRealism_.axialWaves)
     {
@@ -14685,7 +14025,7 @@ float AculeleEngine::renderStringAxialForce(Voice& voice, int stringIndex) noexc
     {
         // Rung out once the force stays under a nanonewton for a whole
         // round trip, about 190 dB under a played note's.
-        if (!(exact::abs(axial.force) < 1.0e-9f))
+        if (!(math::Abs(axial.force) < 1.0e-9f))
             axial.quietSamples = 0;
         else if (++axial.quietSamples > axial.ringDelay + 2)
         {
@@ -14778,18 +14118,18 @@ void AculeleEngine::finishVoice(Voice& voice, int stringIndex,
                                     * referenceRate * horizontalVelocity;
         const float rawEnergy = verticalSlope * verticalSlope
                               + horizontalSlope * horizontalSlope;
-        if (exact::bits(voice.loops[0].currentDelay) != voice.observedSlopeDelay)
+        if (math::BitsOf(voice.loops[0].currentDelay) != voice.observedSlopeDelay)
         {
-            voice.observedSlopeAlpha = 1.0f - std::exp(
+            voice.observedSlopeAlpha = 1.0f - math::Exp(
                 -1.0f / std::max(voice.loops[0].currentDelay, 1.0f));
-            voice.observedSlopeDelay = exact::bits(voice.loops[0].currentDelay);
+            voice.observedSlopeDelay = math::BitsOf(voice.loops[0].currentDelay);
         }
         const float alpha = voice.observedSlopeAlpha;
         const float observed = voice.observedSlopeEnergy
             + alpha * (rawEnergy - voice.observedSlopeEnergy);
-        voice.observedSlopeEnergy = exact::isfinite(observed)
+        voice.observedSlopeEnergy = math::IsFinite(observed)
             ? std::max(observed, 0.0f) : 0.0f;
-        voice.attackSlopeEnergy = exact::isfinite(voice.attackSlopeEnergy)
+        voice.attackSlopeEnergy = math::IsFinite(voice.attackSlopeEnergy)
             ? std::min(std::max(voice.attackSlopeEnergy, 0.0f),
                        voice.observedSlopeEnergy)
             : 0.0f;
@@ -14816,7 +14156,7 @@ void AculeleEngine::finishVoice(Voice& voice, int stringIndex,
         const float tailForce = voice.tailCharacteristicImpedance
             * (2.0f * tailVelocity - bridgeVelocity);
         voice.tailLevel += levelSmoothing_
-            * (exact::abs(tailForce) - voice.tailLevel);
+            * (math::Abs(tailForce) - voice.tailLevel);
         if (voice.tailLevel < 2.0e-7f)
             ++voice.tailQuietSamples;
         else
@@ -14869,7 +14209,7 @@ void AculeleEngine::finishVoice(Voice& voice, int stringIndex,
     }
     const float localReactionForce = impedance
         * (2.0f * verticalVelocity - bridgeVelocity);
-    const float magnitude = exact::abs(localReactionForce);
+    const float magnitude = math::Abs(localReactionForce);
     voice.level += levelSmoothing_ * (magnitude - voice.level);
     voice.peakLevel = std::max(voice.peakLevel, voice.level);
     auto& axial = voice.stringAxialForce;
@@ -14898,11 +14238,11 @@ void AculeleEngine::BodyBank::CaptureFilter::configure(double sampleRate,
     if (!enabled)
         reset();
     enabled = true;
-    airModeHz = exact::isfinite(airMode) && airMode > 0.0f
+    airModeHz = math::IsFinite(airMode) && airMode > 0.0f
         && airMode <= detail::originalAirModeDipUpperHz ? airMode : 0.0f;
     const auto inMidBand = [] (float hz)
     {
-        return exact::isfinite(hz)
+        return math::IsFinite(hz)
             && hz >= detail::originalMidHoleLowerHz / detail::originalMidHoleSearchRatio
             && hz <= detail::originalMidHoleUpperHz;
     };
@@ -14911,7 +14251,7 @@ void AculeleEngine::BodyBank::CaptureFilter::configure(double sampleRate,
                       / sizeof(detail::captureVoicingSections[0]) == sections - 2,
                   "the capture filter must hold every authored section, the air dip "
                   "and the mid-band dip");
-    gain = static_cast<float>(std::pow(10.0,
+    gain = static_cast<float>(math::Exp10(
         (static_cast<double>(detail::captureVoicingLevelDb)
             + detail::originalCaptureLevelAdjustmentDb
             + (airModeHz > 0.0f ? detail::originalAirModeDipLevelDb : 0.0f)
@@ -14963,10 +14303,11 @@ void AculeleEngine::BodyBank::CaptureFilter::configure(double sampleRate,
                                           0.45 * sampleRate);
         const double gainDb = section.gainDb;
         const double q = section.q;
-        const double amplitude = std::pow(10.0, gainDb / 40.0);
+        const double amplitude = math::Exp10(gainDb / 40.0);
         const double omega = 2.0 * doublePi * frequency / sampleRate;
-        const double cosine = std::cos(omega);
-        const double alpha = std::sin(omega) / (2.0 * q);
+        double sine = 0.0, cosine = 1.0;
+        math::SinCos(omega, sine, cosine);
+        const double alpha = sine / (2.0 * q);
         if (kind == detail::CaptureVoicingKind::Peak)
         {
             const double a0 = 1.0 + alpha / amplitude;
@@ -14982,7 +14323,7 @@ void AculeleEngine::BodyBank::CaptureFilter::configure(double sampleRate,
         {
             const bool low = kind == detail::CaptureVoicingKind::LowShelf;
             const double direction = low ? 1.0 : -1.0;
-            const double slope = 2.0 * std::sqrt(amplitude) * alpha;
+            const double slope = 2.0 * math::Sqrt(amplitude) * alpha;
             const double sum = amplitude + 1.0;
             const double difference = amplitude - 1.0;
             const double a0 = sum + direction * difference * cosine + slope;
@@ -15053,8 +14394,8 @@ void AculeleEngine::BodyBank::CaptureFilter::render(BodyOutput& output) noexcept
         const double first = coefficient[1] * input - coefficient[3] * result
                            + state[1];
         const double second = coefficient[2] * input - coefficient[4] * result;
-        state[0] = exact::abs(first) < 1.0e-30 ? 0.0 : first;
-        state[1] = exact::abs(second) < 1.0e-30 ? 0.0 : second;
+        state[0] = math::Abs(first) < 1.0e-30 ? 0.0 : first;
+        state[1] = math::Abs(second) < 1.0e-30 ? 0.0 : second;
         return static_cast<float>(result);
     };
     for (int index = 0; index < activeCount; ++index)
@@ -15294,7 +14635,7 @@ AculeleEngine::BodyOutput AculeleEngine::BodyBank::render(float force, float mom
     {
         const auto flushed = [] (float value)
         {
-            return exact::abs(value) < 1.0e-30f ? 0.0f : value;
+            return math::Abs(value) < 1.0e-30f ? 0.0f : value;
         };
         for (int index = 0; index < count; ++index)
         {
@@ -15394,12 +14735,12 @@ void AculeleEngine::preparePiezoSaddleBank() noexcept
     double maximum = 0.0;
     for (float port : maximumPort)
         maximum += port;
-    maximum *= 2.0 * std::sqrt(static_cast<double>(maximumBendRatioSquared))
-             * std::exp2(1.0 / 12.0);
+    maximum *= 2.0 * math::Sqrt(static_cast<double>(maximumBendRatioSquared))
+             * math::Exp2(1.0 / 12.0);
     // Round the numerical domain outward to a millinewton-second/metre:
     // 2.356 here. This covers float rebase/follower/sum roundoff; it is a
     // storage envelope, not a changed string or mounting parameter.
-    piezoSaddleMaximum_ = static_cast<float>(std::ceil(1000.0 * maximum) / 1000.0);
+    piezoSaddleMaximum_ = static_cast<float>(math::Ceil(1000.0 * maximum) / 1000.0);
     construction = EngineParameters {};
     const auto notes = openNotes(construction.tuning);
     piezoSaddleAnchor_ = 0.0f;
@@ -15429,7 +14770,7 @@ void AculeleEngine::preparePiezoSaddleBank() noexcept
 
 void AculeleEngine::updatePiezoSaddle(float impedance) noexcept
 {
-    if (!(piezoSaddleMaximum_ > 0.0f) || !exact::isfinite(impedance))
+    if (!(piezoSaddleMaximum_ > 0.0f) || !math::IsFinite(impedance))
         return;
     impedance = std::clamp(impedance, 0.0f, piezoSaddleMaximum_);
     if (impedance == piezoSaddleImpedance_)
@@ -15489,9 +14830,9 @@ AculeleEngine::designPiezoSaddle(double sampleRate, double impedance) noexcept
     double a1 = 0.0, a2 = 0.0;
     if (sampleRate >= 16000.0)
     {
-        const double radius = std::exp(-0.5 * d1 / d2 * period);
-        const double damped = 0.5 * std::sqrt(std::max(0.0, 4.0 * d2 * d0 - d1 * d1)) / d2;
-        a1 = -2.0 * radius * std::cos(damped * period);
+        const double radius = math::Exp(-0.5 * d1 / d2 * period);
+        const double damped = 0.5 * math::Sqrt(std::max(0.0, 4.0 * d2 * d0 - d1 * d1)) / d2;
+        a1 = -2.0 * radius * math::Cos(damped * period);
         a2 = radius * radius;
     }
     const bool shortFit = sampleRate < 16000.0 || sampleRate >= 88200.0;
@@ -15503,7 +14844,7 @@ AculeleEngine::designPiezoSaddle(double sampleRate, double impedance) noexcept
     const double dc = 1.0 + a1 + a2;
     const double bottom = 20.0;
     const double top = std::min(20000.0, 0.45 * sampleRate);
-    const double logSpan = std::log(top / bottom);
+    const double logSpan = math::Log(top / bottom);
     std::array<double, maximumFree * maximumFree> triangular {};
     std::array<double, maximumFree> right {};
     // Streaming Givens QR uses a fixed 19x19 workspace and avoids squaring
@@ -15514,7 +14855,7 @@ AculeleEngine::designPiezoSaddle(double sampleRate, double impedance) noexcept
         {
             const auto uj = static_cast<std::size_t>(j);
             const auto diagonal = uj * maximumFree + uj;
-            const double norm = std::hypot(triangular[diagonal], row[uj]);
+            const double norm = math::Hypot(triangular[diagonal], row[uj]);
             if (norm == 0.0)
                 continue;
             const double c = triangular[diagonal] / norm, sn = row[uj] / norm;
@@ -15534,7 +14875,7 @@ AculeleEngine::designPiezoSaddle(double sampleRate, double impedance) noexcept
     constexpr int points = 256;
     for (int point = 0; point < points; ++point)
     {
-        const double frequency = bottom * std::exp(logSpan * point / (points - 1));
+        const double frequency = bottom * math::Exp(logSpan * point / (points - 1));
         const double omega = 2.0 * piDouble * frequency;
         const double numRe = n0 - n2 * omega * omega, numIm = n1 * omega;
         const double denRe = d0 - d2 * omega * omega, denIm = d1 * omega;
@@ -15544,19 +14885,24 @@ AculeleEngine::designPiezoSaddle(double sampleRate, double impedance) noexcept
         std::array<double, piezoSaddleTaps> zRe {}, zIm {};
         for (int k = 0; k < taps; ++k)
         {
-            zRe[static_cast<std::size_t>(k)] = std::cos(k * omega * period);
-            zIm[static_cast<std::size_t>(k)] = -std::sin(k * omega * period);
+            double s = 0.0;
+            double c = 1.0;
+            math::SinCos(k * omega * period, s, c);
+            zRe[static_cast<std::size_t>(k)] = c;
+            zIm[static_cast<std::size_t>(k)] = -s;
         }
         const double aRe = 1.0 + a1 * zRe[1] + a2 * zRe[2];
         const double aIm = a1 * zIm[1] + a2 * zIm[2];
         const double haRe = hRe * aRe - hIm * aIm;
         const double haIm = hRe * aIm + hIm * aRe;
-        const double delayRe = std::cos(targetDelay * omega * period);
-        const double delayIm = -std::sin(targetDelay * omega * period);
+        double delaySin = 0.0;
+        double delayRe = 1.0;
+        math::SinCos(targetDelay * omega * period, delaySin, delayRe);
+        const double delayIm = -delaySin;
         const double targetRe0 = haRe * delayRe - haIm * delayIm;
         const double targetIm0 = haRe * delayIm + haIm * delayRe;
-        const double hMagnitude = std::sqrt(hRe * hRe + hIm * hIm);
-        const double weight = 1.0 / std::sqrt(hMagnitude * (aRe * aRe + aIm * aIm));
+        const double hMagnitude = math::Sqrt(hRe * hRe + hIm * hIm);
+        const double weight = 1.0 / math::Sqrt(hMagnitude * (aRe * aRe + aIm * aIm));
         const auto last = static_cast<std::size_t>(freeTaps);
         // b_last = dc - sum(b_0..b_previous) makes DC transmission exactly
         // one before float storage, including the explicit delay.
@@ -15645,15 +14991,15 @@ float AculeleEngine::renderPiezo(float force) noexcept
     const float forceFloor = piezoForceFloor_;
     // A non-finite force would stay in every state; captureMix_ times NaN
     // would then reach Main even with the piezo unheard.
-    if (!exact::isfinite(force))
+    if (!math::IsFinite(force))
     {
         resetPiezo();
         return 0.0f;
     }
-    const float input = exact::abs(force) < forceFloor ? 0.0f : force;
+    const float input = math::Abs(force) < forceFloor ? 0.0f : force;
     if (piezoSilent_ && input == 0.0f)
     {
-        piezoTrim_ = settlingGlide(piezoTrim_, targetPiezoTrim_, parameterSmoothing_);
+        piezoTrim_ = control::SettlingGlide(piezoTrim_, targetPiezoTrim_, parameterSmoothing_);
         return 0.0f;
     }
     piezoSilent_ = false;
@@ -15661,12 +15007,7 @@ float AculeleEngine::renderPiezo(float force) noexcept
     const auto& saddle = piezoSaddle_;
     auto& x = piezoSaddleInput_;
     auto& y = piezoSaddleOutput_;
-#if defined(__clang__) || defined(__GNUC__)
-    __builtin_memmove(x.data() + 1, x.data(), (x.size() - 1) * sizeof(float));
-#else
-    for (std::size_t i = x.size() - 1; i > 0; --i)
-        x[i] = x[i - 1];
-#endif
+    math::MemMove(x.data() + 1, x.data(), (x.size() - 1) * sizeof(float));
     x[0] = input;
     double feed = 0.0;
 #if defined(__clang__)
@@ -15687,9 +15028,9 @@ float AculeleEngine::renderPiezo(float force) noexcept
     if (input == 0.0f)
     {
         const float saddleFloor = piezoSaddleFloor_;
-        bool quiet = exact::abs(y[0]) < saddleFloor && exact::abs(y[1]) < saddleFloor;
+        bool quiet = math::Abs(y[0]) < saddleFloor && math::Abs(y[1]) < saddleFloor;
         for (float value : x)
-            quiet = quiet && exact::abs(value) < saddleFloor;
+            quiet = quiet && math::Abs(value) < saddleFloor;
         if (quiet && piezoPreamp_.IsQuiet())
             resetPiezo();
     }
@@ -15698,10 +15039,10 @@ float AculeleEngine::renderPiezo(float force) noexcept
     // (ConstructionLoudnessData.h). It is smoothed as one value, like the
     // microphones' reference, so a change glides along one curve and never
     // overshoots where the two factors move apart.
-    piezoTrim_ = settlingGlide(piezoTrim_, targetPiezoTrim_, parameterSmoothing_);
+    piezoTrim_ = control::SettlingGlide(piezoTrim_, targetPiezoTrim_, parameterSmoothing_);
     const auto result = static_cast<float>(
         static_cast<double>(piezoTrim_) * piezoOutputScale_ * piezoPreamp_.OutputVolts());
-    if (!exact::isfinite(result))
+    if (!math::IsFinite(result))
     {
         resetPiezo();
         return 0.0f;
@@ -15806,7 +15147,7 @@ void AculeleEngine::process(float* left, float* right, const OutputBuses& buses,
         // ulp before the 1e-4 test is reached.
         const auto glide = [this] (float value, float target)
         {
-            return settlingGlide(value, target, parameterSmoothing_);
+            return control::SettlingGlide(value, target, parameterSmoothing_);
         };
         bodyAmount_ = glide(bodyAmount_, targetParameters_.bodyAmount);
         width_ = glide(width_, targetParameters_.stereoWidth);
@@ -16083,7 +15424,7 @@ void AculeleEngine::process(float* left, float* right, const OutputBuses& buses,
                     const float shed = (1.0f - voice.releaseStepSlipPole)
                         * voice.releaseStepHeld;
                     voice.releaseStepHeld -= shed;
-                    if (exact::abs(voice.releaseStepHeld) < 1.0e-20f)
+                    if (math::Abs(voice.releaseStepHeld) < 1.0e-20f)
                         voice.releaseStepHeld = 0.0f;
                     const float force = releaseStepPole_ * voice.releaseStepForce
                         + shed;
@@ -16189,7 +15530,7 @@ void AculeleEngine::process(float* left, float* right, const OutputBuses& buses,
         lastPiezoWave_ = piezoWave;
         const float sampleRateRatio = sampleRateRatio_;
         if (bridgeDerivativesNeedPriming_
-            && (exact::abs(reactionWave) + exact::abs(bridgeDisplacement)
+            && (math::Abs(reactionWave) + math::Abs(bridgeDisplacement)
                 > 1.0e-12f))
         {
             bridgeVelocityDerivative_.reset(bridgeDisplacement);
@@ -16350,8 +15691,8 @@ void AculeleEngine::process(float* left, float* right, const OutputBuses& buses,
         // over the same smoothing as the output control, so it never steps a
         // ringing instrument; the mono microphone's own reference glides
         // beside it.
-        outputReference_ = settlingGlide(outputReference_, targetOutputReference_, parameterSmoothing_);
-        monoReference_ = settlingGlide(monoReference_, targetMonoReference_, parameterSmoothing_);
+        outputReference_ = control::SettlingGlide(outputReference_, targetOutputReference_, parameterSmoothing_);
+        monoReference_ = control::SettlingGlide(monoReference_, targetMonoReference_, parameterSmoothing_);
         const float reference = radiationReferenceGain * outputReference_;
         // Preserve the output sum's signed-zero normalization.
         const float dryLeft = bodyScale * spreadLeft + 0.0f;
@@ -16376,8 +15717,8 @@ void AculeleEngine::process(float* left, float* right, const OutputBuses& buses,
         const float loadedPiezo = piezoTransport_;
         piezoTransport_ = nextPiezo;
         const float idlePeak = std::max(
-            std::max(exact::abs(body.left), exact::abs(body.right)),
-            std::max(exact::abs(body.upper), exact::abs(loadedPiezo)));
+            std::max(math::Abs(body.left), math::Abs(body.right)),
+            std::max(math::Abs(body.upper), math::Abs(loadedPiezo)));
         if (piezo != nullptr)
         {
             // The separate Piezo output observes before Capture chooses, at
@@ -16389,7 +15730,7 @@ void AculeleEngine::process(float* left, float* right, const OutputBuses& buses,
             std::array<float, 1> piezoFrame { radiationReferenceGain * outputGain_ * loadedPiezo };
             processOutputStage(piezoOutput_, piezoFrame);
             const float piezoOut = safetyLimit(piezoFrame[0]);
-            piezo[sample] = exact::isfinite(piezoOut) ? piezoOut : 0.0f;
+            piezo[sample] = math::IsFinite(piezoOut) ? piezoOut : 0.0f;
         }
         // The microphones wait out the piezo's pipeline (renderPiezo), so a
         // Capture crossfade and Piezo Mix sum the two sensors as the
@@ -16405,9 +15746,7 @@ void AculeleEngine::process(float* left, float* right, const OutputBuses& buses,
         float roomPeak = 0.0f;
         {
             const float target = clamp(targetParameters_.room, 0.0f, 1.0f);
-            const float next = roomAmount_ + parameterSmoothing_ * (target - roomAmount_);
-            roomAmount_ = next == roomAmount_ || exact::abs(target - next) < 1.0e-4f
-                ? target : next;
+            roomAmount_ = control::SettlingGlide(roomAmount_, target, parameterSmoothing_);
             if (roomAmount_ != 0.0f || room_.active)
             {
                 if (roomAmount_ != roomSendFor_)
@@ -16415,7 +15754,7 @@ void AculeleEngine::process(float* left, float* right, const OutputBuses& buses,
                     // The send: 10 dB lower at each halving of Room.
                     roomSendFor_ = roomAmount_;
                     roomSend_ = roomAmount_ > 0.0f
-                        ? 0.79432823f * std::pow(roomAmount_, 1.66f) : 0.0f;
+                        ? static_cast<float>(0.79432823 * math::Pow(static_cast<double>(roomAmount_), 1.66)) : 0.0f;
                 }
                 float wetLeft = 0.0f;
                 float wetRight = 0.0f;
@@ -16437,7 +15776,7 @@ void AculeleEngine::process(float* left, float* right, const OutputBuses& buses,
                 outputRight += outputGain_ * (wetMid - wetSide);
                 monoMic += 1.41421356f * wetMid * monoReference_
                     / std::max(outputReference_, 1.0e-6f) * outputGain_;
-                roomPeak = std::max(exact::abs(wetLeft), exact::abs(wetRight));
+                roomPeak = std::max(math::Abs(wetLeft), math::Abs(wetRight));
             }
         }
         {
@@ -16463,11 +15802,11 @@ void AculeleEngine::process(float* left, float* right, const OutputBuses& buses,
                     || captureMix_[6] != targetPiezo
                     || captureMix_[7] != targetMono)
                 {
-                    captureMix_[0] = settlingGlide(
+                    captureMix_[0] = control::SettlingGlide(
                         captureMix_[0], targetStereo, parameterSmoothing_);
-                    captureMix_[6] = settlingGlide(
+                    captureMix_[6] = control::SettlingGlide(
                         captureMix_[6], targetPiezo, parameterSmoothing_);
-                    captureMix_[7] = settlingGlide(
+                    captureMix_[7] = control::SettlingGlide(
                         captureMix_[7], targetMono, parameterSmoothing_);
                 }
                 // Mono uses the right observer directly, without summing
@@ -16491,8 +15830,10 @@ void AculeleEngine::process(float* left, float* right, const OutputBuses& buses,
             {
                 piezoBlendFor_ = piezoMix_;
                 const float angle = 0.78539816f * piezoMix_;
-                micBlendGain_ = std::cos(angle);
-                piezoBlendGain_ = std::sin(angle);
+                float sAngle = 0.0f, cAngle = 1.0f;
+                math::SinCos(angle, sAngle, cAngle);
+                micBlendGain_ = cAngle;
+                piezoBlendGain_ = sAngle;
             }
             const float micShare = 1.0f - captureMix_[6];
             const float micGain = 1.0f - micShare * (1.0f - micBlendGain_);
@@ -16514,8 +15855,8 @@ void AculeleEngine::process(float* left, float* right, const OutputBuses& buses,
         processOutputStage(mainOutput_, frame);
         outputLeft = safetyLimit(frame[0]);
         outputRight = safetyLimit(frame[1]);
-        left[sample] = exact::isfinite(outputLeft) ? outputLeft : 0.0f;
-        right[sample] = exact::isfinite(outputRight) ? outputRight : 0.0f;
+        left[sample] = math::IsFinite(outputLeft) ? outputLeft : 0.0f;
+        right[sample] = math::IsFinite(outputRight) ? outputRight : 0.0f;
         processIdleFlush(std::max(idlePeak, roomPeak));
         // Scheduled releases run inside this loop. Their repeat history must
         // use the same absolute sample as a note-on issued between blocks.
@@ -16528,7 +15869,7 @@ void AculeleEngine::RoomAmbience::prepare(double hostRate,
 {
     using RoomDesign = protocodus::dsp::reverbs::AcousticCaptureRoomDesign;
     rateConversion = correctedRateConversion;
-    decimation = std::max(1, static_cast<int>(std::ceil(hostRate / RoomDesign::kMaximumRate)));
+    decimation = std::max(1, static_cast<int>(math::Ceil(hostRate / RoomDesign::kMaximumRate)));
     inverseDecimation = 1.0f / static_cast<float>(decimation);
     const double rate = hostRate / decimation;
     const int conversionDelay = rateConversion && decimation > 1 ? converterOrder : 0;
@@ -16544,10 +15885,10 @@ void AculeleEngine::RoomAmbience::prepare(double hostRate,
         for (int index = 0; index <= order; ++index)
         {
             const double offset = index - 0.5 * order;
-            const double window = 0.42 - 0.5 * std::cos(2.0 * piDouble * index / order)
-                + 0.08 * std::cos(4.0 * piDouble * index / order);
+            const double window = 0.42 - 0.5 * math::Cos(2.0 * piDouble * index / order)
+                + 0.08 * math::Cos(4.0 * piDouble * index / order);
             const double sinc = offset == 0.0 ? 2.0 * cutoff
-                : std::sin(2.0 * piDouble * cutoff * offset) / (piDouble * offset);
+                : math::Sin(2.0 * piDouble * cutoff * offset) / (piDouble * offset);
             const double coefficient = window * sinc;
             converterCoefficients[static_cast<std::size_t>(index)]
                 = static_cast<float>(coefficient);

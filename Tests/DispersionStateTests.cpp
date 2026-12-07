@@ -2,6 +2,7 @@
 // This is intentionally one translation unit, without linking AculeleDSP.
 #include "../Source/DSP/AculeleEngine.cpp"
 
+#include <complex>
 #include <cstdio>
 #include <cstring>
 #include <memory>

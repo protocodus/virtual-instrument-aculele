@@ -2,8 +2,9 @@
 
 #include "AculeleEngine.h"
 
+#include "ProtocodusDSP/Math/FastMath.h"
+
 #include <array>
-#include <cmath>
 
 namespace aculele
 {
@@ -85,7 +86,8 @@ inline EngineParameters engineParameters(const FactoryPreset& preset) noexcept
     result.piezoMix = preset.piezoMix;
     result.releaseNoise = preset.releaseNoise;
     result.room = preset.room;
-    result.outputGain = std::pow(10.0f, preset.outputDecibels / 20.0f);
+    result.outputGain = static_cast<float>(
+        protocodus::dsp::math::DecibelsToGain(static_cast<double>(preset.outputDecibels)));
     return result;
 }
 } // namespace aculele

@@ -1,7 +1,7 @@
 #include "AculelePerformer.h"
+#include "ProtocodusDSP/Math/Builtins.h"
 
 #include <algorithm>
-#include <cmath>
 #include <limits>
 
 namespace aculele
@@ -49,7 +49,8 @@ int curvedStrumDelay(int string, int first, int last, bool upstroke,
     // Keep the existing measured traversal range and exact endpoints. Only
     // the interior timing changes; physical gaps, MIDI onset, host latency
     // and the engine's common stroke-speed/rhythm constraint are retained.
-    return static_cast<int>(std::lround(progress * static_cast<float>(spanSamples)));
+    return static_cast<int>(protocodus::dsp::math::Lround(
+        static_cast<double>(progress * static_cast<float>(spanSamples))));
 }
 
 // A continuous gesture, whose next value supersedes it: pitch bend,
@@ -91,12 +92,13 @@ bool dispatchable(const std::uint8_t* data, int size) noexcept
 
 int Performer::gatherWindowSamples(double sampleRate) noexcept
 {
-    return static_cast<int>(std::lround(chordGatherSeconds * sampleRate));
+    return static_cast<int>(protocodus::dsp::math::Lround(chordGatherSeconds * sampleRate));
 }
 
 int Performer::fingerLookaheadSamples(double sampleRate) noexcept
 {
-    return static_cast<int>(std::lround(AculeleEngine::fingerLookaheadSeconds * sampleRate));
+    return static_cast<int>(protocodus::dsp::math::Lround(
+        AculeleEngine::fingerLookaheadSeconds * sampleRate));
 }
 
 Performer::Performer() noexcept
@@ -423,13 +425,14 @@ bool Performer::pendulumUpstroke(std::int64_t strokeSample,
                                  std::int64_t interval) const noexcept
 {
     const double sixteenth = 15.0 / tempoBpm_ * sampleRate_;
-    const auto sixteenths = std::llround(static_cast<double>(interval) / sixteenth);
+    const auto sixteenths = protocodus::dsp::math::RoundToInt64(
+        static_cast<double>(interval) / sixteenth);
     const bool inSixteenths = sixteenths % 2 != 0
         || (sixteenthSwingSample_ >= 0
             && static_cast<double>(strokeSample - sixteenthSwingSample_)
                 <= 16.0 * sixteenth);
     const auto steps = inSixteenths ? sixteenths
-        : std::llround(static_cast<double>(interval) / (2.0 * sixteenth));
+        : protocodus::dsp::math::RoundToInt64(static_cast<double>(interval) / (2.0 * sixteenth));
     return steps % 2 != 0 || steps == 0 ? !lastStrokeUpstroke_ : lastStrokeUpstroke_;
 }
 
@@ -438,7 +441,7 @@ bool Performer::pendulumUpstroke(std::int64_t strokeSample,
 void Performer::rememberStroke(std::int64_t strokeSample, std::int64_t interval,
                                bool restarted) noexcept
 {
-    if (!restarted && std::llround(static_cast<double>(interval) * tempoBpm_
+    if (!restarted && protocodus::dsp::math::RoundToInt64(static_cast<double>(interval) * tempoBpm_
                         / (15.0 * sampleRate_)) % 2 != 0)
         sixteenthSwingSample_ = strokeSample;
     lastStrokeSample_ = strokeSample;
@@ -906,8 +909,9 @@ void Performer::flushNoteGroup() noexcept
                         : std::numeric_limits<float>::max();
                     const auto scattered = [&](int string)
                     {
-                        return static_cast<int>(std::lround(std::min(
-                            place[static_cast<std::size_t>(string)] - earliest, latest)));
+                        return static_cast<int>(protocodus::dsp::math::Lround(
+                            static_cast<double>(std::min(
+                                place[static_cast<std::size_t>(string)] - earliest, latest))));
                     };
                     for (int index = 0; index < pendingNoteOnCount_; ++index)
                         if (sounds[static_cast<std::size_t>(index)])

@@ -23,6 +23,8 @@
 #endif
 
 #include "ProtocodusDSP/Control/Smoother.h"
+#include "ProtocodusDSP/Filters/Biquad.h"
+#include "ProtocodusDSP/Filters/OnePole.h"
 #include "ProtocodusDSP/Filters/SecondOrderAllpass.h"
 #include "ProtocodusDSP/Filters/StringLoss.h"
 #include "ProtocodusDSP/Filters/Thiran.h"
@@ -30,6 +32,8 @@
 #include "ProtocodusDSP/Math/Complex.h"
 #include "ProtocodusDSP/Math/CpuFeatures.h"
 #include "ProtocodusDSP/Math/FastMath.h"
+#include "ProtocodusDSP/Math/LinearAlgebra.h"
+#include "ProtocodusDSP/Math/Simd.h"
 
 #include <algorithm>
 #include <cassert>
@@ -3232,10 +3236,11 @@ void AculeleEngine::OnePoleCoefficients::configureRate(float referencePole,
     // keeping DC gain exactly one instead of rounding three coefficients
     // independently. 1-c*w stays positive at every supported rate;
     // unlike solving for a new mix, this never divides by a vanishing pole.
-    const double warp = (48000.0 - sampleRate) / (48000.0 + sampleRate);
-    const double denominator = 1.0 - referencePole * warp;
-    delayedInputGain = static_cast<float>(warp * (1.0 - referencePole) / denominator);
-    ratePole = static_cast<float>((referencePole - warp) / denominator);
+    const double remappedPole = filters::BilinearPoleRemap(
+        static_cast<double>(referencePole), sampleRate, 48000.0);
+    ratePole = static_cast<float>(remappedPole);
+    delayedInputGain = static_cast<float>(
+        (1.0 - remappedPole) * (48000.0 - sampleRate) / (2.0 * 48000.0));
 }
 
 void AculeleEngine::StringLoop::setCurrentDelay(float samples) noexcept
@@ -3604,8 +3609,9 @@ ACULELE_FORCED_INLINE double AculeleEngine::StringLoop::readDelay(float samples)
         s0 = data[idx0];
     }
 
-    // Second-order Thiran allpass, exactly lossless at every frequency (see
-    // delayAnchor). Direct form I in double precision: the only state is the
+    // Second-order Thiran allpass in difference form (H(1) = 1, flushing
+    // sub-1e-100 output history) to avoid cancelling terms during quiet
+    // retunes. Direct form I in double precision: the only state is the
     // two previous outputs, and the previous inputs are read from the line at
     // whichever tap is current, so when a slewing delay crosses a band edge and
     // moves the tap and the coefficients together, the filter's memory of its
@@ -3614,18 +3620,15 @@ ACULELE_FORCED_INLINE double AculeleEngine::StringLoop::readDelay(float samples)
     // transients in time-varying allpass fractional delay filters with
     // application to digital waveguide modeling", ICMC 1995, 327-334, which
     // for a line-read section is exactly this signal-valued state.
-    const double first = thiranFirst;
-    const double second = thiranSecond;
-    // H(1)=1: a constant travelling-wave potential is not string motion.
-    // Pair equal input/history terms before multiplying, so that gauge is
-    // preserved exactly even when the fractional coefficients or anchor
-    // change. The expanded four-product form introduced rounding impulses
-    // from its large cancelling terms during an otherwise quiet retune.
-    const double output = static_cast<double>(s2)
-                        + first * (static_cast<double>(s1) - allpassY1)
-                        + second * (static_cast<double>(s0) - allpassY2);
-    allpassY2 = allpassY1;
-    allpassY1 = output;
+    filters::Thiran2<double> thiran { 0.0, 0.0, allpassY1, allpassY2 };
+    const double output = thiran.ProcessTap(
+        static_cast<double>(s0),
+        static_cast<double>(s1),
+        static_cast<double>(s2),
+        static_cast<double>(thiranFirst),
+        static_cast<double>(thiranSecond));
+    allpassY2 = thiran.y2;
+    allpassY1 = thiran.y1;
     return output;
 }
 ACULELE_FORCED_INLINE_END
@@ -3707,19 +3710,31 @@ void AculeleEngine::StringLoop::switchLeadingDispersion(
         double following = allpassY2;
         if (whole >= 2)
         {
-            next = static_cast<double>(at(whole + 2))
-                 + first * (static_cast<double>(at(whole + 1)) - allpassY1)
-                 + second * (static_cast<double>(at(whole)) - allpassY2);
-            following = static_cast<double>(at(whole + 1))
-                      + first * (static_cast<double>(at(whole)) - next)
-                      + second * (static_cast<double>(at(whole - 1)) - allpassY1);
+            filters::Thiran2<double> thiran { 0.0, 0.0, allpassY1, allpassY2 };
+            next = thiran.ProcessTap(static_cast<double>(at(whole)),
+                                     static_cast<double>(at(whole + 1)),
+                                     static_cast<double>(at(whole + 2)),
+                                     first, second);
+            following = thiran.ProcessTap(static_cast<double>(at(whole - 1)),
+                                          static_cast<double>(at(whole)),
+                                          static_cast<double>(at(whole + 1)),
+                                          first, second);
+            section.x1 = following;
+            section.x2 = next;
+            section.y1 = allpassY1;
+            section.y2 = allpassY2;
+            allpassY1 = thiran.y1;
+            allpassY2 = thiran.y2;
         }
-        section.x1 = following;
-        section.x2 = next;
-        section.y1 = allpassY1;
-        section.y2 = allpassY2;
-        allpassY1 = following;
-        allpassY2 = next;
+        else
+        {
+            section.x1 = following;
+            section.x2 = next;
+            section.y1 = allpassY1;
+            section.y2 = allpassY2;
+            allpassY1 = following;
+            allpassY2 = next;
+        }
         setCurrentDelay(currentDelay - 2.0f);
     }
     else
@@ -3950,24 +3965,10 @@ ACULELE_FORCED_INLINE void AculeleEngine::StringLoop::advancePair(
                                  Double2 input, float a10, float a11,
                                  float a20, float a21) noexcept
         {
-            const Double2 a1 = Double2::Of(static_cast<double>(a10), static_cast<double>(a11));
-            const Double2 a2 = Double2::Of(static_cast<double>(a20), static_cast<double>(a21));
-            const Double2 x1 = Double2::Of(s0.x1, s1.x1);
-            const Double2 x2 = Double2::Of(s0.x2, s1.x2);
-            const Double2 y1 = Double2::Of(s0.y1, s1.y1);
-            const Double2 y2 = Double2::Of(s0.y2, s1.y2);
-            const Double2 output = math::MulAdd(
-                math::MulAdd(x2, x1 - y1, a1), input - y2, a2);
-            s0.x2 = x1[0];
-            s1.x2 = x1[1];
-            s0.x1 = input[0];
-            s1.x1 = input[1];
-            s0.y2 = y1[0];
-            s1.y2 = y1[1];
-            const Double2 flushed = math::FlushDenormal(output);
-            s0.y1 = flushed[0];
-            s1.y1 = flushed[1];
-            return output;
+            return filters::ProcessPair(
+                s0, s1, input,
+                Double2::Of(static_cast<double>(a10), static_cast<double>(a11)),
+                Double2::Of(static_cast<double>(a20), static_cast<double>(a21)));
         };
 
         Double2 delayed = Double2::Of(normal.advanceDelayAndRead(delaySmoothing),
@@ -14674,34 +14675,32 @@ void AculeleEngine::BodyBank::CaptureFilter::render(BodyOutput& output) noexcept
     if (!enabled)
         return;
 #if defined(__clang__) || defined(__GNUC__)
-    typedef double Pair __attribute__((vector_size(16), aligned(8), may_alias));
-    typedef std::int64_t Mask2 __attribute__((vector_size(16), aligned(8), may_alias));
-    // IEEE binary64 magnitude bits for 1.0e-30: 0x39b4484bfeebc2a0.
-    constexpr std::int64_t floorBits = 0x39b4484bfeebc2a0ll;
-    Pair signal = { static_cast<double>(output.left), static_cast<double>(output.right) };
+    using Double2 = math::Double2;
+    Double2 signal = Double2::Of(static_cast<double>(output.left),
+                                 static_cast<double>(output.right));
     for (int index = 0; index < activeCount; ++index)
     {
         const auto slot = static_cast<std::size_t>(active[static_cast<std::size_t>(index)]);
         const auto& c = coefficients[slot];
         auto& sl = stateLeft[slot];
         auto& sr = stateRight[slot];
-        const Pair s0 = { sl[0], sr[0] };
-        const Pair s1 = { sl[1], sr[1] };
-        const Pair result = c[0] * signal + s0;
-        const Pair first = c[1] * signal - c[3] * result + s1;
-        const Pair second = c[2] * signal - c[4] * result;
-        const Mask2 fBits = reinterpret_cast<Mask2>(first);
-        const Mask2 sBits = reinterpret_cast<Mask2>(second);
-        const Pair fFlushed = reinterpret_cast<Pair>(
-            fBits & ~((fBits & 0x7fffffffffffffffll) < floorBits));
-        const Pair sFlushed = reinterpret_cast<Pair>(
-            sBits & ~((sBits & 0x7fffffffffffffffll) < floorBits));
-        sl[0] = fFlushed[0];
-        sr[0] = fFlushed[1];
-        sl[1] = sFlushed[0];
-        sr[1] = sFlushed[1];
-        signal = Pair { static_cast<double>(static_cast<float>(result[0])),
-                        static_cast<double>(static_cast<float>(result[1])) };
+        filters::BiquadPair section;
+        section.b0 = Double2::Splat(c[0]);
+        section.b1 = Double2::Splat(c[1]);
+        section.b2 = Double2::Splat(c[2]);
+        section.a1 = Double2::Splat(c[3]);
+        section.a2 = Double2::Splat(c[4]);
+        section.z1 = Double2::Of(sl[0], sr[0]);
+        section.z2 = Double2::Of(sl[1], sr[1]);
+        const Double2 result = section.Process(signal);
+        const Double2 first = math::FlushTiny(section.z1, 1.0e-30);
+        const Double2 second = math::FlushTiny(section.z2, 1.0e-30);
+        sl[0] = first[0];
+        sr[0] = first[1];
+        sl[1] = second[0];
+        sr[1] = second[1];
+        signal = Double2::Of(static_cast<double>(static_cast<float>(result[0])),
+                             static_cast<double>(static_cast<float>(result[1])));
     }
     output.left = static_cast<float>(signal[0]) * gain;
     output.right = static_cast<float>(signal[1]) * gain;
@@ -14894,10 +14893,10 @@ struct BodyBankAvx2
         };
         const int fullOrdered = bank.soundingOrdered / BodyBank::lanes * BodyBank::lanes;
         const int parallel = (bank.ordered + BodyBank::lanes - 1) / BodyBank::lanes * BodyBank::lanes;
-        const int fullCount = std::max(parallel, bank.count / BodyBank::lanes * BodyBank::lanes);
+        const int fullCount = std::max(parallel, bank.soundingCount / BodyBank::lanes * BodyBank::lanes);
         const std::array<int, 2> passStart { 0, parallel };
         const std::array<int, 2> passLimit { fullOrdered, fullCount };
-        const std::array<int, 2> passTail { bank.soundingOrdered, bank.count };
+        const std::array<int, 2> passTail { bank.soundingOrdered, bank.soundingCount };
         for (int pass = 0; pass < 2; ++pass)
         {
             int index = passStart[static_cast<std::size_t>(pass)];
@@ -14926,7 +14925,13 @@ struct BodyBankAvx2
             }
             const int tail = passTail[static_cast<std::size_t>(pass)];
             if (limit < tail)
-                add4(limit, tail - limit);
+            {
+                const auto tailKind = bank.groupKind[static_cast<std::size_t>(limit / BodyBank::lanes)];
+                if (tailKind == BodyBank::restingGroup)
+                    rest4(limit);
+                else if (tailKind == BodyBank::soundingGroup)
+                    add4(limit, tail - limit);
+            }
         }
         const auto foldSum = [] (const Vector8& sum8, const Vector4& sum4) __attribute__((always_inline))
         {
@@ -14991,14 +14996,14 @@ void BodyBankAvx2::flush(BodyBank& bank) noexcept
         __builtin_memcpy(values.data() + index, &cleared, sizeof(cleared));
     };
     int index = 0;
-    for (; index + 8 <= bank.count; index += 8)
+    for (; index + 8 <= bank.soundingCount; index += 8)
     {
         flush8(bank.real, index);
         flush8(bank.imaginary, index);
         flush8(bank.momentReal, index);
         flush8(bank.momentImaginary, index);
     }
-    for (; index < bank.count; index += BodyBank::lanes)
+    for (; index < bank.soundingCount; index += BodyBank::lanes)
     {
         flush4(bank.real, index);
         flush4(bank.imaginary, index);
@@ -15018,19 +15023,30 @@ void AculeleEngine::BodyBank::load(const std::array<BodyMode, bodyModeCount>& mo
     };
     count = std::clamp(modeCount, 0, bodyModeCount);
     ordered = std::clamp(orderedCount, 0, count);
+    const auto groupHeard = [&heardGroups] (int index)
+    {
+        return heardGroups[static_cast<std::size_t>(index / lanes)];
+    };
     soundingOrdered = ordered;
-    while (soundingOrdered > 0 && !sounds(soundingOrdered - 1))
+    while (soundingOrdered > 0 && !groupHeard(soundingOrdered - 1)
+           && !sounds(soundingOrdered - 1))
         --soundingOrdered;
+    soundingCount = count;
     const int parallel = (ordered + lanes - 1) / lanes * lanes;
-    while (count > parallel && !sounds(count - 1))
-        --count;
+    while (soundingCount > parallel && !groupHeard(soundingCount - 1)
+           && !sounds(soundingCount - 1))
+        --soundingCount;
     for (int group = 0; group < groups; ++group)
     {
         const auto slot = static_cast<std::size_t>(group);
-        bool silent = true;
+        bool groupSilent = true;
         for (int index = group * lanes; index < (group + 1) * lanes; ++index)
-            silent = silent && (index >= count || !sounds(index));
-        groupKind[slot] = !silent ? soundingGroup
+        {
+            const bool activeSlot = index < ordered
+                || (index >= parallel && index < count);
+            groupSilent = groupSilent && (!activeSlot || !sounds(index));
+        }
+        groupKind[slot] = !groupSilent ? soundingGroup
             : heardGroups[slot] ? restingGroup : unheardGroup;
     }
     for (int group = groups - 1; group >= 0; --group)
@@ -15056,7 +15072,7 @@ void AculeleEngine::BodyBank::load(const std::array<BodyMode, bodyModeCount>& mo
         rightMomentImaginary[slot] = mode.rightMomentImaginary;
         // A mode render skips rests, so it starts from rest if a later
         // Shape or Wood sounds it.
-        if (index >= count || (index >= soundingOrdered && index < ordered)
+        if (index >= soundingCount || (index >= soundingOrdered && index < ordered)
             || groupKind[slot / lanes] == unheardGroup)
             real[slot] = imaginary[slot] = momentReal[slot] = momentImaginary[slot] = 0.0f;
     }
@@ -15193,12 +15209,24 @@ AculeleEngine::BodyOutput AculeleEngine::BodyBank::render(float force, float mom
         const int fullOrdered = soundingOrdered / lanes * lanes;
         runs(0, fullOrdered);
         if (fullOrdered < soundingOrdered)
-            add(fullOrdered, soundingOrdered - fullOrdered);
+        {
+            const auto tailKind = groupKind[static_cast<std::size_t>(fullOrdered / lanes)];
+            if (tailKind == restingGroup)
+                rest(fullOrdered);
+            else if (tailKind == soundingGroup)
+                add(fullOrdered, soundingOrdered - fullOrdered);
+        }
         const int parallel = (ordered + lanes - 1) / lanes * lanes;
-        const int fullCount = std::max(parallel, count / lanes * lanes);
+        const int fullCount = std::max(parallel, soundingCount / lanes * lanes);
         runs(parallel, fullCount);
-        if (fullCount < count)
-            add(fullCount, count - fullCount);
+        if (fullCount < soundingCount)
+        {
+            const auto tailKind = groupKind[static_cast<std::size_t>(fullCount / lanes)];
+            if (tailKind == restingGroup)
+                rest(fullCount);
+            else if (tailKind == soundingGroup)
+                add(fullCount, soundingCount - fullCount);
+        }
         output.left = 2.0f * ((leftSum[0] + leftSum[1]) + (leftSum[2] + leftSum[3]));
         output.right = 2.0f * ((rightSum[0] + rightSum[1]) + (rightSum[2] + rightSum[3]));
         if (flushing)
@@ -15216,7 +15244,7 @@ AculeleEngine::BodyOutput AculeleEngine::BodyBank::render(float force, float mom
                 const Mask tiny = magnitude < 0x0da24260;
                 store(values, index, reinterpret_cast<Vector>(bits & ~tiny));
             };
-            for (int index = 0; index < count; index += lanes)
+            for (int index = 0; index < soundingCount; index += lanes)
             {
                 flush(real, index);
                 flush(imaginary, index);
@@ -15226,9 +15254,13 @@ AculeleEngine::BodyOutput AculeleEngine::BodyBank::render(float force, float mom
         }
     }
 #else
-    for (int index = 0; index < count; ++index)
+    std::array<float, lanes> leftSum {}, rightSum {};
+    for (int index = 0; index < soundingCount; ++index)
     {
         if (index >= soundingOrdered && index < ordered)
+            continue;
+        const auto kind = groupKind[static_cast<std::size_t>(index / lanes)];
+        if (kind == unheardGroup)
             continue;
         const auto i = static_cast<std::size_t>(index);
         const float nextReal = force + poleReal[i] * real[i] - poleImaginary[i] * imaginary[i];
@@ -15237,22 +15269,27 @@ AculeleEngine::BodyOutput AculeleEngine::BodyBank::render(float force, float mom
                                    - poleImaginary[i] * momentImaginary[i];
         const float nextMomentImaginary = poleImaginary[i] * momentReal[i]
                                         + poleReal[i] * momentImaginary[i];
-        output.left += 2.0f * (leftReal[i] * nextReal - leftImaginary[i] * nextImaginary
-            + leftMomentReal[i] * nextMomentReal - leftMomentImaginary[i] * nextMomentImaginary);
-        output.right += 2.0f * (rightReal[i] * nextReal - rightImaginary[i] * nextImaginary
-            + rightMomentReal[i] * nextMomentReal - rightMomentImaginary[i] * nextMomentImaginary);
+        if (kind == soundingGroup)
+        {
+            leftSum[i % lanes] += leftReal[i] * nextReal - leftImaginary[i] * nextImaginary
+                + leftMomentReal[i] * nextMomentReal - leftMomentImaginary[i] * nextMomentImaginary;
+            rightSum[i % lanes] += rightReal[i] * nextReal - rightImaginary[i] * nextImaginary
+                + rightMomentReal[i] * nextMomentReal - rightMomentImaginary[i] * nextMomentImaginary;
+        }
         real[i] = nextReal;
         imaginary[i] = nextImaginary;
         momentReal[i] = nextMomentReal;
         momentImaginary[i] = nextMomentImaginary;
     }
+    output.left = 2.0f * ((leftSum[0] + leftSum[1]) + (leftSum[2] + leftSum[3]));
+    output.right = 2.0f * ((rightSum[0] + rightSum[1]) + (rightSum[2] + rightSum[3]));
     if (flushing)
     {
         const auto flushed = [] (float value)
         {
             return math::Abs(value) < 1.0e-30f ? 0.0f : value;
         };
-        for (int index = 0; index < count; ++index)
+        for (int index = 0; index < soundingCount; ++index)
         {
             const auto i = static_cast<std::size_t>(index);
             real[i] = flushed(real[i]);
@@ -15266,7 +15303,7 @@ AculeleEngine::BodyOutput AculeleEngine::BodyBank::render(float force, float mom
     if (force == 0.0f && moment == 0.0f && output.left == 0.0f && output.right == 0.0f)
     {
         bool quiet = true;
-        for (int i = 0; i < count; ++i)
+        for (int i = 0; i < soundingCount; ++i)
         {
             if (i >= soundingOrdered && i < ordered)
                 continue;
@@ -15460,33 +15497,8 @@ AculeleEngine::designPiezoSaddle(double sampleRate, double impedance) noexcept
     const double bottom = 20.0;
     const double top = std::min(20000.0, 0.45 * sampleRate);
     const double logSpan = math::Log(top / bottom);
-    std::array<double, maximumFree * maximumFree> triangular {};
-    std::array<double, maximumFree> right {};
-    // Streaming Givens QR uses a fixed 19x19 workspace and avoids squaring
-    // the longer basis's condition number in normal equations. Setup only.
-    const auto append = [&] (std::array<double, maximumFree> row, double value)
-    {
-        for (int j = 0; j < freeTaps; ++j)
-        {
-            const auto uj = static_cast<std::size_t>(j);
-            const auto diagonal = uj * maximumFree + uj;
-            const double norm = math::Hypot(triangular[diagonal], row[uj]);
-            if (norm == 0.0)
-                continue;
-            const double c = triangular[diagonal] / norm, sn = row[uj] / norm;
-            for (int k = j; k < freeTaps; ++k)
-            {
-                const auto uk = static_cast<std::size_t>(k);
-                const auto at = uj * maximumFree + uk;
-                const double previous = triangular[at];
-                triangular[at] = c * previous + sn * row[uk];
-                row[uk] = -sn * previous + c * row[uk];
-            }
-            const double previous = right[uj];
-            right[uj] = c * previous + sn * value;
-            value = -sn * previous + c * value;
-        }
-    };
+    math::GivensQrSolver<maximumFree> solver;
+    solver.Reset(static_cast<std::size_t>(freeTaps));
     constexpr int points = 256;
     for (int point = 0; point < points; ++point)
     {
@@ -15530,19 +15542,11 @@ AculeleEngine::designPiezoSaddle(double sampleRate, double impedance) noexcept
             realRow[uj] = weight * (zRe[uj] - zRe[last]);
             imaginaryRow[uj] = weight * (zIm[uj] - zIm[last]);
         }
-        append(realRow, weight * targetRe);
-        append(imaginaryRow, weight * targetIm);
+        solver.AddRow(realRow.data(), weight * targetRe);
+        solver.AddRow(imaginaryRow.data(), weight * targetIm);
     }
     std::array<double, maximumFree> solution {};
-    for (int i = freeTaps - 1; i >= 0; --i)
-    {
-        const auto ui = static_cast<std::size_t>(i);
-        double value = right[ui];
-        for (int k = i + 1; k < freeTaps; ++k)
-            value -= triangular[ui * maximumFree + static_cast<std::size_t>(k)]
-                * solution[static_cast<std::size_t>(k)];
-        solution[ui] = value / triangular[ui * maximumFree + ui];
-    }
+    solver.Solve(solution.data());
     PiezoSaddleFilter filter;
     double sum = 0.0;
     for (int k = 0; k < freeTaps; ++k)
@@ -16515,7 +16519,7 @@ void AculeleEngine::RoomAmbience::prepare(double hostRate,
         for (int part = 0; part < decimation; ++part)
         {
             auto& coefficients = converterPhases[static_cast<std::size_t>(part)];
-            coefficients.fill(0.0f);
+            coefficients.fill(0.0);
             double phaseSum = 0.0;
             for (int index = part; index <= order; index += decimation)
                 phaseSum += converterCoefficients[static_cast<std::size_t>(index)];
@@ -16541,9 +16545,9 @@ void AculeleEngine::RoomAmbience::resetConverter() noexcept
     phase = 0;
     accumulator = 0.0f;
     previousLeft = previousRight = 0.0f;
-    converterInput.fill(0.0f);
-    converterLeft.fill(0.0f);
-    converterRight.fill(0.0f);
+    converterInput.fill(0.0);
+    for (auto& pair : converterStereo)
+        pair = { 0.0, 0.0 };
     converterInputHead = converterOutputHead = 0;
 }
 
@@ -16560,53 +16564,67 @@ void AculeleEngine::RoomAmbience::process(float input, float& left,
     active = true;
     if (rateConversion && decimation > 1)
     {
-        converterInput[static_cast<std::size_t>(converterInputHead)] = input;
+        converterInput[static_cast<std::size_t>(converterInputHead)]
+            = converterInput[static_cast<std::size_t>(converterInputHead + converterLength)]
+            = input;
         if (phase == 0)
         {
-            double filtered = 0.0;
-            int index = converterInputHead;
+            // The newest sample first: coefficient k takes the sample k old.
+            const double* samples = converterInput.data() + converterInputHead + converterLength;
+            // Four running sums taking the taps in turn: one sum waited on
+            // each of its 129 or more additions before the next. Each product
+            // of two floats is exact in double; only the order of the double
+            // additions changes, by about 1e-16 of the sum, which the float
+            // below almost always rounds away.
+            const auto tap = [&] (int coefficient)
+            {
+                return static_cast<double>(converterCoefficients[static_cast<std::size_t>(coefficient)])
+                    * samples[-coefficient];
+            };
+            double sum0 = 0.0, sum1 = 0.0, sum2 = 0.0, sum3 = 0.0;
             int coefficient = 0;
-            // Walk the two contiguous parts of the ring in the original
-            // coefficient order. Every product and addition stays unchanged;
-            // only the per-tap wrap test moves outside the inner loops.
-            for (; index >= 0; --index, ++coefficient)
+            for (; coefficient + 3 < converterLength; coefficient += 4)
             {
-                filtered += static_cast<double>(converterCoefficients[static_cast<std::size_t>(coefficient)])
-                    * converterInput[static_cast<std::size_t>(index)];
+                sum0 += tap(coefficient);
+                sum1 += tap(coefficient + 1);
+                sum2 += tap(coefficient + 2);
+                sum3 += tap(coefficient + 3);
             }
-            for (index = converterLength - 1; coefficient < converterLength; --index, ++coefficient)
-            {
-                filtered += static_cast<double>(converterCoefficients[static_cast<std::size_t>(coefficient)])
-                    * converterInput[static_cast<std::size_t>(index)];
-            }
+            for (; coefficient < converterLength; ++coefficient)
+                sum0 += tap(coefficient);
+            const double filtered = (sum0 + sum1) + (sum2 + sum3);
             step(filterInput(static_cast<float>(filtered)));
             converterOutputHead = converterOutputHead == converterOrder
                 ? 0 : converterOutputHead + 1;
-            converterLeft[static_cast<std::size_t>(converterOutputHead)] = currentLeft;
-            converterRight[static_cast<std::size_t>(converterOutputHead)] = currentRight;
+            converterStereo[static_cast<std::size_t>(converterOutputHead)]
+                = converterStereo[static_cast<std::size_t>(converterOutputHead
+                                                           + converterOrder + 1)]
+                = { currentLeft, currentRight };
         }
         converterInputHead = converterInputHead + 1 == converterLength
             ? 0 : converterInputHead + 1;
         const auto& coefficients = converterPhases[static_cast<std::size_t>(phase)];
-        double sumLeft = 0.0, sumRight = 0.0;
-        int index = converterOutputHead;
+        // The newest pair first: coefficient k takes the pair k samples old.
+        const auto* pairs = converterStereo[static_cast<std::size_t>(
+            converterOutputHead + converterOrder + 1)].data();
+        const auto tap = [&] (std::size_t coefficient)
+        {
+            return math::Double2::Splat(coefficients[coefficient])
+                * math::Double2::Load(pairs - 2 * coefficient);
+        };
+        math::Double2 even = math::Double2::Splat(0.0);
+        math::Double2 odd = math::Double2::Splat(0.0);
         std::size_t coefficient = 0;
-        for (; index >= 0; --index, ++coefficient)
+        for (; coefficient + 1 < coefficients.size(); coefficient += 2)
         {
-            sumLeft += static_cast<double>(coefficients[coefficient])
-                * converterLeft[static_cast<std::size_t>(index)];
-            sumRight += static_cast<double>(coefficients[coefficient])
-                * converterRight[static_cast<std::size_t>(index)];
+            even += tap(coefficient);
+            odd += tap(coefficient + 1);
         }
-        for (index = converterOrder; coefficient < coefficients.size(); --index, ++coefficient)
-        {
-            sumLeft += static_cast<double>(coefficients[coefficient])
-                * converterLeft[static_cast<std::size_t>(index)];
-            sumRight += static_cast<double>(coefficients[coefficient])
-                * converterRight[static_cast<std::size_t>(index)];
-        }
-        left = static_cast<float>(sumLeft);
-        right = static_cast<float>(sumRight);
+        for (; coefficient < coefficients.size(); ++coefficient)
+            even += tap(coefficient);
+        const math::Double2 sum = even + odd;
+        left = static_cast<float>(sum[0]);
+        right = static_cast<float>(sum[1]);
         phase = phase + 1 == decimation ? 0 : phase + 1;
         return;
     }

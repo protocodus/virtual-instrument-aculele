@@ -92,8 +92,8 @@ struct AculeleEngineTestAccess
     {
         const auto& room = engine.room_;
         return protocodus::dsp::reverbs::AcousticCaptureRoomTestAccess::stateFinite(room)
-            && finite(room.converterInput) && finite(room.converterLeft)
-            && finite(room.converterRight) && finite(room.accumulator)
+            && finite(room.converterInput) && finite(room.converterStereo)
+            && finite(room.accumulator)
             && finite(room.previousLeft) && finite(room.previousRight);
     }
 

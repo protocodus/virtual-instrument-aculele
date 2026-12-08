@@ -34,6 +34,7 @@ struct AculeleEngineTestAccess
         bank.soundingOrdered = 61;
         bank.ordered = 68;
         bank.count = 75;
+        bank.soundingCount = 75;
         bank.real[2] = 0.5e-30f;
         bank.imaginary[9] = -0.5e-30f;
         bank.momentReal[60] = 1.0e-30f;

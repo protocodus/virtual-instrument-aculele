@@ -1882,6 +1882,7 @@ private:
         // Scaled down from a guitar, the soprano's bank puts 64 of 160 modes
         // there at 48 kHz.
         int soundingOrdered { 0 };
+        int soundingCount { 0 };
         bool silent { true };
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
         // Runtime SIMD tier for BodyBank::render: 1 baseline, 2 AVX2, 3 AVX2+FMA3.
@@ -2371,10 +2372,18 @@ private:
         float previousLeft { 0.0f }, previousRight { 0.0f };
         int converterLength { 1 };
         int converterInputHead { 0 }, converterOutputHead { 0 };
-        std::array<float, converterOrder + 1> converterLeft {}, converterRight {};
-        std::array<float, converterCapacity> converterCoefficients {}, converterInput {};
-        std::array<std::array<float, converterOrder + 1>, maximumDecimation>
+        std::array<float, converterCapacity> converterCoefficients {};
+        // The room's input as doubles, written twice, converterLength apart,
+        // so the newest converterLength samples are one run of memory.
+        std::array<double, 2 * converterCapacity> converterInput {};
+        // Each phase's float coefficients, held as doubles (exactly) to
+        // multiply both outputs' doubles.
+        std::array<std::array<double, converterOrder + 1>, maximumDecimation>
             converterPhases {};
+        // The room's outputs, left and right side by side, as doubles. The
+        // ring is written twice, a ring's length apart, so its newest
+        // converterOrder + 1 pairs are always one run of memory.
+        std::array<std::array<double, 2>, 2 * (converterOrder + 1)> converterStereo {};
 
         void prepare(double hostRate, bool directionalReflections = false,
                      bool correctedRateConversion = false) noexcept;

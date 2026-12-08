@@ -27,6 +27,7 @@
 #include "ProtocodusDSP/Filters/Thiran.h"
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/Complex.h"
+#include "ProtocodusDSP/Math/CpuFeatures.h"
 #include "ProtocodusDSP/Math/FastMath.h"
 
 #include <algorithm>
@@ -86,6 +87,19 @@ namespace
 // The constants are the same double values std::numbers gives.
 constexpr double piDouble = 3.141592653589793238462643383279502884;
 constexpr double sqrt2Double = 1.414213562373095048801688724209698079;
+
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
+inline std::uint8_t detectBodySimdTier() noexcept
+{
+#if defined(__clang__)
+    if (protocodus::dsp::math::HasAvx2Fma())
+        return 3;
+#endif
+    if (protocodus::dsp::math::HasAvx2())
+        return 2;
+    return 1;
+}
+#endif
 
 template <typename T>
 class ConstSpan
@@ -2955,6 +2969,10 @@ AculeleEngine::AculeleEngine() noexcept
         voice.midiNote = voice.openMidi;
     }
     restartRandomDraws();
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
+    bodyBank_.simdTier = detectBodySimdTier();
+    fadingBodyBank_.simdTier = bodyBank_.simdTier;
+#endif
 }
 
 // Every random draw starts again from the constructor's seeds, so a
@@ -4543,6 +4561,10 @@ void AculeleEngine::prepare(double sampleRate, int)
         / (0.020f * static_cast<float>(sampleRate_));
     room_.prepare(sampleRate_, performanceRealism_.directionalRoom,
                   performanceRealism_.roomRateConversion);
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
+    bodyBank_.simdTier = detectBodySimdTier();
+    fadingBodyBank_.simdTier = bodyBank_.simdTier;
+#endif
     prepareBodyConfigurations();
     prepared_ = true;
     restartRandomDraws();
@@ -14590,6 +14612,286 @@ void AculeleEngine::BodyBank::CaptureFilter::render(BodyOutput& output) noexcept
 #endif
 }
 
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
+struct BodyBankAvx2
+{
+    using BodyBank = AculeleEngine::BodyBank;
+    using BodyOutput = AculeleEngine::BodyOutput;
+    using Lanes = BodyBank::Lanes;
+
+    // One forced-inline 8-wide body shared by the x86-64 AVX2 wrappers.
+    // Keeping contraction off on the float32 two-pole state recurrence and
+    // 4-wide tails preserves bit-identical mode states against SSE2, while the
+    // non-recursive 8-wide residue accumulations contract to FMA3 under the
+    // Clang target("avx2,fma") wrapper. GCC stops at tier 2 (AVX2 without FMA)
+    // because it lacks statement-scoped fp-contract control.
+    ACULELE_FORCED_INLINE_BEGIN
+    __attribute__((always_inline))
+    static inline void renderImpl(
+        BodyBank& bank, float force, float moment, BodyOutput& output) noexcept
+    {
+        typedef float Vector8 __attribute__((vector_size(32), aligned(4), may_alias));
+        typedef float Vector4 __attribute__((vector_size(16), aligned(4), may_alias));
+        typedef std::int32_t Mask4 __attribute__((vector_size(16), aligned(4), may_alias));
+        static_assert(alignof(Vector8) == 4 && alignof(Vector4) == 4 && alignof(Mask4) == 4,
+                      "body modal arrays require unaligned SIMD loads");
+        const auto load8 = [] (const Lanes& values, int index, Vector8& value) __attribute__((always_inline))
+        {
+            __builtin_memcpy(&value, values.data() + index, sizeof(value));
+        };
+        const auto store8 = [] (Lanes& values, int index, const Vector8& value) __attribute__((always_inline))
+        {
+            __builtin_memcpy(values.data() + index, &value, sizeof(value));
+        };
+        const auto load4 = [] (const Lanes& values, int index, Vector4& value) __attribute__((always_inline))
+        {
+            __builtin_memcpy(&value, values.data() + index, sizeof(value));
+        };
+        const auto store4 = [] (Lanes& values, int index, const Vector4& value) __attribute__((always_inline))
+        {
+            __builtin_memcpy(values.data() + index, &value, sizeof(value));
+        };
+        const Vector8 force8 = { force, force, force, force, force, force, force, force };
+        const Vector8 moment8 = { moment, moment, moment, moment, moment, moment, moment, moment };
+        const Vector4 force4 = { force, force, force, force };
+        const Vector4 moment4 = { moment, moment, moment, moment };
+        const auto rest8 = [&] (int index) __attribute__((always_inline))
+        {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+            Vector8 pr, pim, re, im, mr, mi;
+            load8(bank.poleReal, index, pr);
+            load8(bank.poleImaginary, index, pim);
+            load8(bank.real, index, re);
+            load8(bank.imaginary, index, im);
+            load8(bank.momentReal, index, mr);
+            load8(bank.momentImaginary, index, mi);
+            store8(bank.real, index, force8 + pr * re - pim * im);
+            store8(bank.imaginary, index, pim * re + pr * im);
+            store8(bank.momentReal, index, moment8 + pr * mr - pim * mi);
+            store8(bank.momentImaginary, index, pim * mr + pr * mi);
+        };
+        const auto rest4 = [&] (int index) __attribute__((always_inline))
+        {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+            Vector4 pr, pim, re, im, mr, mi;
+            load4(bank.poleReal, index, pr);
+            load4(bank.poleImaginary, index, pim);
+            load4(bank.real, index, re);
+            load4(bank.imaginary, index, im);
+            load4(bank.momentReal, index, mr);
+            load4(bank.momentImaginary, index, mi);
+            store4(bank.real, index, force4 + pr * re - pim * im);
+            store4(bank.imaginary, index, pim * re + pr * im);
+            store4(bank.momentReal, index, moment4 + pr * mr - pim * mi);
+            store4(bank.momentImaginary, index, pim * mr + pr * mi);
+        };
+        Vector8 leftSum8 {};
+        Vector8 rightSum8 {};
+        Vector4 leftSum4 {};
+        Vector4 rightSum4 {};
+        const auto stepState8 = [&] (int index, Vector8& nextReal, Vector8& nextImaginary,
+                                     Vector8& nextMomentReal, Vector8& nextMomentImaginary) __attribute__((always_inline))
+        {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+            Vector8 pr, pim, re, im, mr, mi;
+            load8(bank.poleReal, index, pr);
+            load8(bank.poleImaginary, index, pim);
+            load8(bank.real, index, re);
+            load8(bank.imaginary, index, im);
+            load8(bank.momentReal, index, mr);
+            load8(bank.momentImaginary, index, mi);
+            nextReal = force8 + pr * re - pim * im;
+            nextImaginary = pim * re + pr * im;
+            nextMomentReal = moment8 + pr * mr - pim * mi;
+            nextMomentImaginary = pim * mr + pr * mi;
+            store8(bank.real, index, nextReal);
+            store8(bank.imaginary, index, nextImaginary);
+            store8(bank.momentReal, index, nextMomentReal);
+            store8(bank.momentImaginary, index, nextMomentImaginary);
+        };
+        const auto add8 = [&] (int index) __attribute__((always_inline))
+        {
+            Vector8 nextReal, nextImaginary, nextMomentReal, nextMomentImaginary;
+            stepState8(index, nextReal, nextImaginary, nextMomentReal, nextMomentImaginary);
+            Vector8 lr, li, lmr, lmi, rr, ri, rmr, rmi;
+            load8(bank.leftReal, index, lr);
+            load8(bank.leftImaginary, index, li);
+            load8(bank.leftMomentReal, index, lmr);
+            load8(bank.leftMomentImaginary, index, lmi);
+            load8(bank.rightReal, index, rr);
+            load8(bank.rightImaginary, index, ri);
+            load8(bank.rightMomentReal, index, rmr);
+            load8(bank.rightMomentImaginary, index, rmi);
+            leftSum8 = leftSum8 + lr * nextReal - li * nextImaginary
+                + lmr * nextMomentReal - lmi * nextMomentImaginary;
+            rightSum8 = rightSum8 + rr * nextReal - ri * nextImaginary
+                + rmr * nextMomentReal - rmi * nextMomentImaginary;
+        };
+        const auto add4 = [&] (int index, int valid) __attribute__((always_inline))
+        {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+            Vector4 pr, pim, re, im, mr, mi;
+            load4(bank.poleReal, index, pr);
+            load4(bank.poleImaginary, index, pim);
+            load4(bank.real, index, re);
+            load4(bank.imaginary, index, im);
+            load4(bank.momentReal, index, mr);
+            load4(bank.momentImaginary, index, mi);
+            const Vector4 nextReal = force4 + pr * re - pim * im;
+            const Vector4 nextImaginary = pim * re + pr * im;
+            const Vector4 nextMomentReal = moment4 + pr * mr - pim * mi;
+            const Vector4 nextMomentImaginary = pim * mr + pr * mi;
+            Vector4 lr, li, lmr, lmi, rr, ri, rmr, rmi;
+            load4(bank.leftReal, index, lr);
+            load4(bank.leftImaginary, index, li);
+            load4(bank.leftMomentReal, index, lmr);
+            load4(bank.leftMomentImaginary, index, lmi);
+            load4(bank.rightReal, index, rr);
+            load4(bank.rightImaginary, index, ri);
+            load4(bank.rightMomentReal, index, rmr);
+            load4(bank.rightMomentImaginary, index, rmi);
+            Vector4 leftPart = lr * nextReal - li * nextImaginary
+                + lmr * nextMomentReal - lmi * nextMomentImaginary;
+            Vector4 rightPart = rr * nextReal - ri * nextImaginary
+                + rmr * nextMomentReal - rmi * nextMomentImaginary;
+            store4(bank.real, index, nextReal);
+            store4(bank.imaginary, index, nextImaginary);
+            store4(bank.momentReal, index, nextMomentReal);
+            store4(bank.momentImaginary, index, nextMomentImaginary);
+            if (valid < BodyBank::lanes)
+            {
+                const Mask4 lane = { 0, 1, 2, 3 };
+                const Mask4 summed = lane < valid;
+                leftPart = reinterpret_cast<Vector4>(reinterpret_cast<Mask4>(leftPart) & summed);
+                rightPart = reinterpret_cast<Vector4>(reinterpret_cast<Mask4>(rightPart) & summed);
+            }
+            leftSum4 += leftPart;
+            rightSum4 += rightPart;
+        };
+        const int fullOrdered = bank.soundingOrdered / BodyBank::lanes * BodyBank::lanes;
+        const int parallel = (bank.ordered + BodyBank::lanes - 1) / BodyBank::lanes * BodyBank::lanes;
+        const int fullCount = std::max(parallel, bank.count / BodyBank::lanes * BodyBank::lanes);
+        const std::array<int, 2> passStart { 0, parallel };
+        const std::array<int, 2> passLimit { fullOrdered, fullCount };
+        const std::array<int, 2> passTail { bank.soundingOrdered, bank.count };
+        for (int pass = 0; pass < 2; ++pass)
+        {
+            int index = passStart[static_cast<std::size_t>(pass)];
+            const int limit = passLimit[static_cast<std::size_t>(pass)];
+            while (index < limit)
+            {
+                const auto slot = static_cast<std::size_t>(index) / BodyBank::lanes;
+                const BodyBank::GroupKind kind = bank.groupKind[slot];
+                const int end = std::min(static_cast<int>(bank.runEnd[slot]) * BodyBank::lanes, limit);
+                if (kind == BodyBank::unheardGroup)
+                    index = end;
+                else if (kind == BodyBank::restingGroup)
+                {
+                    for (; index + 8 <= end; index += 8)
+                        rest8(index);
+                    for (; index < end; index += BodyBank::lanes)
+                        rest4(index);
+                }
+                else
+                {
+                    for (; index + 8 <= end; index += 8)
+                        add8(index);
+                    for (; index < end; index += BodyBank::lanes)
+                        add4(index, BodyBank::lanes);
+                }
+            }
+            const int tail = passTail[static_cast<std::size_t>(pass)];
+            if (limit < tail)
+                add4(limit, tail - limit);
+        }
+        const auto foldSum = [] (const Vector8& sum8, const Vector4& sum4) __attribute__((always_inline))
+        {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+            Vector4 low, high;
+            __builtin_memcpy(&low, &sum8, sizeof(low));
+            __builtin_memcpy(&high, reinterpret_cast<const char*>(&sum8) + sizeof(low), sizeof(high));
+            const Vector4 total = (low + high) + sum4;
+            return 2.0f * ((total[0] + total[1]) + (total[2] + total[3]));
+        };
+        output.left = foldSum(leftSum8, leftSum4);
+        output.right = foldSum(rightSum8, rightSum4);
+    }
+    ACULELE_FORCED_INLINE_END
+
+    static void render(BodyBank& bank, float force, float moment, BodyOutput& output) noexcept;
+    static void renderFma(BodyBank& bank, float force, float moment, BodyOutput& output) noexcept;
+    static void flush(BodyBank& bank) noexcept;
+};
+
+ACULELE_NOINLINE __attribute__((target("avx2,no-fma")))
+void BodyBankAvx2::render(BodyBank& bank, float force, float moment, BodyOutput& output) noexcept
+{
+    renderImpl(bank, force, moment, output);
+}
+
+ACULELE_NOINLINE __attribute__((target("avx2,fma")))
+void BodyBankAvx2::renderFma(BodyBank& bank, float force, float moment, BodyOutput& output) noexcept
+{
+    renderImpl(bank, force, moment, output);
+}
+
+ACULELE_NOINLINE __attribute__((target("avx2")))
+void BodyBankAvx2::flush(BodyBank& bank) noexcept
+{
+    static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559,
+                  "body state flush requires IEEE binary32");
+    typedef float Vector8 __attribute__((vector_size(32), aligned(4), may_alias));
+    typedef std::int32_t Mask8 __attribute__((vector_size(32), aligned(4), may_alias));
+    typedef float Vector4 __attribute__((vector_size(16), aligned(4), may_alias));
+    typedef std::int32_t Mask4 __attribute__((vector_size(16), aligned(4), may_alias));
+    const auto flush8 = [] (Lanes& values, int index)
+    {
+        Vector8 raw;
+        __builtin_memcpy(&raw, values.data() + index, sizeof(raw));
+        const Mask8 bits = reinterpret_cast<Mask8>(raw);
+        const Mask8 magnitude = bits & 0x7fffffff;
+        const Mask8 tiny = magnitude < 0x0da24260;
+        const Vector8 cleared = reinterpret_cast<Vector8>(bits & ~tiny);
+        __builtin_memcpy(values.data() + index, &cleared, sizeof(cleared));
+    };
+    const auto flush4 = [] (Lanes& values, int index)
+    {
+        Vector4 raw;
+        __builtin_memcpy(&raw, values.data() + index, sizeof(raw));
+        const Mask4 bits = reinterpret_cast<Mask4>(raw);
+        const Mask4 magnitude = bits & 0x7fffffff;
+        const Mask4 tiny = magnitude < 0x0da24260;
+        const Vector4 cleared = reinterpret_cast<Vector4>(bits & ~tiny);
+        __builtin_memcpy(values.data() + index, &cleared, sizeof(cleared));
+    };
+    int index = 0;
+    for (; index + 8 <= bank.count; index += 8)
+    {
+        flush8(bank.real, index);
+        flush8(bank.imaginary, index);
+        flush8(bank.momentReal, index);
+        flush8(bank.momentImaginary, index);
+    }
+    for (; index < bank.count; index += BodyBank::lanes)
+    {
+        flush4(bank.real, index);
+        flush4(bank.imaginary, index);
+        flush4(bank.momentReal, index);
+        flush4(bank.momentImaginary, index);
+    }
+}
+#endif
+
 void AculeleEngine::BodyBank::load(const std::array<BodyMode, bodyModeCount>& modes,
                                    int modeCount, int orderedCount,
                                    const std::array<bool, groups>& heardGroups) noexcept
@@ -14644,14 +14946,16 @@ void AculeleEngine::BodyBank::load(const std::array<BodyMode, bodyModeCount>& mo
     }
 }
 
-// Each mode's two-pole step, four modes at a time. Each lane is the scalar
-// expression's own sequence of IEEE operations (the same products, sums and
-// order), so each mode's states and contributions are the scalar ones bit for
-// bit. The contributions gather in four-lane accumulators, added across lanes
-// once per sample: the sum is the modes' in another order, a change in its
-// last bits only (131.9 dB or more under the RMS of each of 63 test renders,
-// nothing in the strings or the bridge, Docs/benchmarks/cpu-2026-11-16.md).
-// Only modes below count are summed; lanes past it are zero padding.
+// Each mode's two-pole step, four modes at a time on ARM64 and x86-64 SSE2,
+// and eight modes at a time via runtime-dispatched x86-64 AVX2 (no-FMA) and
+// AVX2+FMA3 (BodyBankAvx2) inside sounding and resting runs, falling back to
+// four lanes for odd trailing groups and partial tails. Every path keeps the
+// float32 two-pole state recurrence bit-identical to the scalar sequence;
+// four-lane sums stay within 131.9 dB under RMS on the test renders
+// (Docs/benchmarks/cpu-2026-11-16.md), while x86-64 8-lane AVX2 reduction and
+// AVX2+FMA3 residue multiply-adds stay <= -133.9 dB and <= -133.7 dB RMS
+// against SSE2 (`Aculele.BodyBankSimd`). Only modes below count are summed; lanes past it are zero
+// padding.
 AculeleEngine::BodyOutput AculeleEngine::BodyBank::render(float force, float moment) noexcept
 {
     if (silent && force == 0.0f && moment == 0.0f)
@@ -14669,126 +14973,140 @@ AculeleEngine::BodyOutput AculeleEngine::BodyBank::render(float force, float mom
     if (flushing)
         flushPhase = 0;
 #if defined(__clang__) || defined(__GNUC__)
-    typedef float Vector __attribute__((vector_size(16), aligned(4), may_alias));
-    typedef std::int32_t Mask __attribute__((vector_size(16), aligned(4), may_alias));
-    const auto load = [] (const Lanes& values, int index)
+#if defined(__x86_64__) || defined(_M_X64)
+    if (simdTier >= 2)
     {
-        Vector value;
-        __builtin_memcpy(&value, values.data() + index, sizeof(value));
-        return value;
-    };
-    const auto store = [] (Lanes& values, int index, Vector value)
+        if (simdTier == 3)
+            BodyBankAvx2::renderFma(*this, force, moment, output);
+        else
+            BodyBankAvx2::render(*this, force, moment, output);
+        if (flushing)
+            BodyBankAvx2::flush(*this);
+    }
+    else
+#endif
     {
-        __builtin_memcpy(values.data() + index, &value, sizeof(value));
-    };
-    const Vector forceLanes = { force, force, force, force };
-    const Vector momentLanes = { moment, moment, moment, moment };
-    // One group of four lanes advanced; its contributions to the two sums.
-    // A resting group's states advanced, as advance does, without its sums.
-    const auto rest = [&] (int index)
-    {
-        const Vector pr = load(poleReal, index);
-        const Vector pim = load(poleImaginary, index);
-        const Vector re = load(real, index);
-        const Vector im = load(imaginary, index);
-        const Vector mr = load(momentReal, index);
-        const Vector mi = load(momentImaginary, index);
-        store(real, index, forceLanes + pr * re - pim * im);
-        store(imaginary, index, pim * re + pr * im);
-        store(momentReal, index, momentLanes + pr * mr - pim * mi);
-        store(momentImaginary, index, pim * mr + pr * mi);
-    };
-    Vector leftSum = { 0.0f, 0.0f, 0.0f, 0.0f };
-    Vector rightSum = { 0.0f, 0.0f, 0.0f, 0.0f };
-    // The first `valid` lanes of a group advanced and summed.
-    const auto add = [&] (int index, int valid)
-    {
-        const Vector pr = load(poleReal, index);
-        const Vector pim = load(poleImaginary, index);
-        const Vector re = load(real, index);
-        const Vector im = load(imaginary, index);
-        const Vector mr = load(momentReal, index);
-        const Vector mi = load(momentImaginary, index);
-        const Vector nextReal = forceLanes + pr * re - pim * im;
-        const Vector nextImaginary = pim * re + pr * im;
-        const Vector nextMomentReal = momentLanes + pr * mr
-                                    - pim * mi;
-        const Vector nextMomentImaginary = pim * mr
-                                         + pr * mi;
-        Vector leftPart = load(leftReal, index) * nextReal
-            - load(leftImaginary, index) * nextImaginary
-            + load(leftMomentReal, index) * nextMomentReal
-            - load(leftMomentImaginary, index) * nextMomentImaginary;
-        Vector rightPart = load(rightReal, index) * nextReal
-            - load(rightImaginary, index) * nextImaginary
-            + load(rightMomentReal, index) * nextMomentReal
-            - load(rightMomentImaginary, index) * nextMomentImaginary;
-        store(real, index, nextReal);
-        store(imaginary, index, nextImaginary);
-        store(momentReal, index, nextMomentReal);
-        store(momentImaginary, index, nextMomentImaginary);
-        if (valid < lanes)
+        typedef float Vector __attribute__((vector_size(16), aligned(4), may_alias));
+        typedef std::int32_t Mask __attribute__((vector_size(16), aligned(4), may_alias));
+        const auto load = [] (const Lanes& values, int index)
         {
-            const Mask lane = { 0, 1, 2, 3 };
-            const Mask summed = lane < valid;
-            leftPart = reinterpret_cast<Vector>(reinterpret_cast<Mask>(leftPart) & summed);
-            rightPart = reinterpret_cast<Vector>(reinterpret_cast<Mask>(rightPart) & summed);
-        }
-        leftSum += leftPart;
-        rightSum += rightPart;
-    };
-    // Runs of sounding, resting and unheard groups, each in its own loop,
-    // from index to limit, a whole number of groups. A group index is its
-    // first mode's over lanes.
-    const auto runs = [&] (int index, int limit)
-    {
-        while (index < limit)
-        {
-            const auto slot = static_cast<std::size_t>(index) / lanes;
-            const GroupKind kind = groupKind[slot];
-            const int end = std::min(static_cast<int>(runEnd[slot]) * lanes, limit);
-            if (kind == unheardGroup)
-                index = end;
-            else if (kind == restingGroup)
-                for (; index < end; index += lanes)
-                    rest(index);
-            else
-                for (; index < end; index += lanes)
-                    add(index, lanes);
-        }
-    };
-    const int fullOrdered = soundingOrdered / lanes * lanes;
-    runs(0, fullOrdered);
-    if (fullOrdered < soundingOrdered)
-        add(fullOrdered, soundingOrdered - fullOrdered);
-    const int parallel = (ordered + lanes - 1) / lanes * lanes;
-    const int fullCount = std::max(parallel, count / lanes * lanes);
-    runs(parallel, fullCount);
-    if (fullCount < count)
-        add(fullCount, count - fullCount);
-    output.left = 2.0f * ((leftSum[0] + leftSum[1]) + (leftSum[2] + leftSum[3]));
-    output.right = 2.0f * ((rightSum[0] + rightSum[1]) + (rightSum[2] + rightSum[3]));
-    if (flushing)
-    {
-        // IEEE binary32 magnitude bits increase with finite positive value.
-        // 0x0da24260 is exactly the float 1e-30 threshold; equality is
-        // retained. NaN/Inf magnitudes lie above it, while either zero sign
-        // flushes to +0.
-        static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559,
-                      "body state flush requires IEEE binary32");
-        const auto flush = [&] (Lanes& values, int index)
-        {
-            const Mask bits = reinterpret_cast<Mask>(load(values, index));
-            const Mask magnitude = bits & 0x7fffffff;
-            const Mask tiny = magnitude < 0x0da24260;
-            store(values, index, reinterpret_cast<Vector>(bits & ~tiny));
+            Vector value;
+            __builtin_memcpy(&value, values.data() + index, sizeof(value));
+            return value;
         };
-        for (int index = 0; index < count; index += lanes)
+        const auto store = [] (Lanes& values, int index, Vector value)
         {
-            flush(real, index);
-            flush(imaginary, index);
-            flush(momentReal, index);
-            flush(momentImaginary, index);
+            __builtin_memcpy(values.data() + index, &value, sizeof(value));
+        };
+        const Vector forceLanes = { force, force, force, force };
+        const Vector momentLanes = { moment, moment, moment, moment };
+        // One group of four lanes advanced; its contributions to the two sums.
+        // A resting group's states advanced, as advance does, without its sums.
+        const auto rest = [&] (int index)
+        {
+            const Vector pr = load(poleReal, index);
+            const Vector pim = load(poleImaginary, index);
+            const Vector re = load(real, index);
+            const Vector im = load(imaginary, index);
+            const Vector mr = load(momentReal, index);
+            const Vector mi = load(momentImaginary, index);
+            store(real, index, forceLanes + pr * re - pim * im);
+            store(imaginary, index, pim * re + pr * im);
+            store(momentReal, index, momentLanes + pr * mr - pim * mi);
+            store(momentImaginary, index, pim * mr + pr * mi);
+        };
+        Vector leftSum = { 0.0f, 0.0f, 0.0f, 0.0f };
+        Vector rightSum = { 0.0f, 0.0f, 0.0f, 0.0f };
+        // The first `valid` lanes of a group advanced and summed.
+        const auto add = [&] (int index, int valid)
+        {
+            const Vector pr = load(poleReal, index);
+            const Vector pim = load(poleImaginary, index);
+            const Vector re = load(real, index);
+            const Vector im = load(imaginary, index);
+            const Vector mr = load(momentReal, index);
+            const Vector mi = load(momentImaginary, index);
+            const Vector nextReal = forceLanes + pr * re - pim * im;
+            const Vector nextImaginary = pim * re + pr * im;
+            const Vector nextMomentReal = momentLanes + pr * mr
+                                        - pim * mi;
+            const Vector nextMomentImaginary = pim * mr
+                                             + pr * mi;
+            Vector leftPart = load(leftReal, index) * nextReal
+                - load(leftImaginary, index) * nextImaginary
+                + load(leftMomentReal, index) * nextMomentReal
+                - load(leftMomentImaginary, index) * nextMomentImaginary;
+            Vector rightPart = load(rightReal, index) * nextReal
+                - load(rightImaginary, index) * nextImaginary
+                + load(rightMomentReal, index) * nextMomentReal
+                - load(rightMomentImaginary, index) * nextMomentImaginary;
+            store(real, index, nextReal);
+            store(imaginary, index, nextImaginary);
+            store(momentReal, index, nextMomentReal);
+            store(momentImaginary, index, nextMomentImaginary);
+            if (valid < lanes)
+            {
+                const Mask lane = { 0, 1, 2, 3 };
+                const Mask summed = lane < valid;
+                leftPart = reinterpret_cast<Vector>(reinterpret_cast<Mask>(leftPart) & summed);
+                rightPart = reinterpret_cast<Vector>(reinterpret_cast<Mask>(rightPart) & summed);
+            }
+            leftSum += leftPart;
+            rightSum += rightPart;
+        };
+        // Runs of sounding, resting and unheard groups, each in its own loop,
+        // from index to limit, a whole number of groups. A group index is its
+        // first mode's over lanes.
+        const auto runs = [&] (int index, int limit)
+        {
+            while (index < limit)
+            {
+                const auto slot = static_cast<std::size_t>(index) / lanes;
+                const GroupKind kind = groupKind[slot];
+                const int end = std::min(static_cast<int>(runEnd[slot]) * lanes, limit);
+                if (kind == unheardGroup)
+                    index = end;
+                else if (kind == restingGroup)
+                    for (; index < end; index += lanes)
+                        rest(index);
+                else
+                    for (; index < end; index += lanes)
+                        add(index, lanes);
+            }
+        };
+        const int fullOrdered = soundingOrdered / lanes * lanes;
+        runs(0, fullOrdered);
+        if (fullOrdered < soundingOrdered)
+            add(fullOrdered, soundingOrdered - fullOrdered);
+        const int parallel = (ordered + lanes - 1) / lanes * lanes;
+        const int fullCount = std::max(parallel, count / lanes * lanes);
+        runs(parallel, fullCount);
+        if (fullCount < count)
+            add(fullCount, count - fullCount);
+        output.left = 2.0f * ((leftSum[0] + leftSum[1]) + (leftSum[2] + leftSum[3]));
+        output.right = 2.0f * ((rightSum[0] + rightSum[1]) + (rightSum[2] + rightSum[3]));
+        if (flushing)
+        {
+            // IEEE binary32 magnitude bits increase with finite positive value.
+            // 0x0da24260 is exactly the float 1e-30 threshold; equality is
+            // retained. NaN/Inf magnitudes lie above it, while either zero sign
+            // flushes to +0.
+            static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559,
+                          "body state flush requires IEEE binary32");
+            const auto flush = [&] (Lanes& values, int index)
+            {
+                const Mask bits = reinterpret_cast<Mask>(load(values, index));
+                const Mask magnitude = bits & 0x7fffffff;
+                const Mask tiny = magnitude < 0x0da24260;
+                store(values, index, reinterpret_cast<Vector>(bits & ~tiny));
+            };
+            for (int index = 0; index < count; index += lanes)
+            {
+                flush(real, index);
+                flush(imaginary, index);
+                flush(momentReal, index);
+                flush(momentImaginary, index);
+            }
         }
     }
 #else

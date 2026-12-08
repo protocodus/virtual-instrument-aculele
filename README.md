@@ -22,6 +22,10 @@ One demo per factory preset, all seven, each phrase written for what its preset 
 
 ## Version history
 
+### 0.4.73 — 2026-12-08 — Eight-wide AVX2 body modes on x86-64
+
+Added runtime-dispatched x86-64 8-wide AVX2 and AVX2+FMA3 paths for the body modal bank (`BodyBank::render`) and its 16-sample subnormal flush, pairing four-mode groups inside sounding and resting runs and falling back to four lanes for odd groups and partial tails. ARM64 and baseline x86-64 SSE2 remain bit-identical to `0.4.72`. Across parity checks (`Aculele.BodyBankSimd`), mode states stay bit-identical to SSE2 and output differences stay `133 dB` or more under RMS (`-133.9 dB` or lower on AVX2 and `-133.7 dB` or lower on AVX2+FMA3 under Rosetta).
+
 ### 0.4.72 — 2026-12-07 — Legato lines and overlapped chord changes stay in one hand
 
 Ported Acustra's hand-preserving allocator updates (`legatoLines`, `chordChangeTakesHand`, `formingChordMovesSounded`, and a 40 ms release on vacated sounded chord strings) and pinned `ProtocodusDSP` to v0.25.0 (`8fb96c4`). Overlapped legato melodies now stay in position on the string under the finger rather than climbing up the neck onto remaining open strings, overlapped chord changes take strings held by the previous chord to stay in hand, and rolled chords still forming can refret an already-sounded note while stopping the vacated string in 40 ms (adopted under the owner's standing rule with an A/B set rendered, not yet heard; [decision](Docs/decisions.md)). Added the `PerformanceRealism::pickReleaseDirection` switch, on by default so `0.4.39`'s non-negative `|X|` pick-release polarity remains unchanged (turning it off restores pre-`0.4.39` velocity-dependent polarity), keeping all seven preset demos bit-identical to `0.4.71`.

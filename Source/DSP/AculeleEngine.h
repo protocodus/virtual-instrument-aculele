@@ -1812,6 +1812,9 @@ private:
     // compiler has vector extensions (the Rack toolchain emits no vectors of
     // its own). bodyModes_ stays the configured record; load() copies its
     // coefficients here. The states live here only.
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
+    friend struct BodyBankAvx2;
+#endif
     struct BodyBank
     {
         // A capture correction acts on the summed microphone pressure, not
@@ -1869,6 +1872,11 @@ private:
         // there at 48 kHz.
         int soundingOrdered { 0 };
         bool silent { true };
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
+        // Runtime SIMD tier for BodyBank::render: 1 baseline, 2 AVX2, 3 AVX2+FMA3.
+        // Probed once in AculeleEngine's constructor and prepare(), never on the audio thread.
+        std::uint8_t simdTier { 1 };
+#endif
         // Samples since the states' last flush (render).
         static constexpr int flushPeriod = 16;
         int flushPhase { 0 };
@@ -1920,6 +1928,8 @@ private:
         // samples a flush of tiny states.
         BodyOutput render(float force, float moment) noexcept;
     };
+    static_assert(alignof(BodyBank) <= 8,
+                  "BodyBank must stay within Jukebox phdsp64 8-byte alignment");
 
     static EngineParameters sanitise(const EngineParameters&) noexcept;
     static PhysicalCalibration sanitise(const PhysicalCalibration&) noexcept;

@@ -256,7 +256,7 @@ void warmAndAdd()
     // the third at the correct position, rather than merely agreeing with
     // another call to warmSections that omits the same state.
     auto manual = makeLoop(true, true);
-    for (float x : sum)
+    for (double x : sum)
     {
         x = manual->thirdDispersion.process(x, manual->thirdDispersionA1,
                                               manual->thirdDispersionA2);

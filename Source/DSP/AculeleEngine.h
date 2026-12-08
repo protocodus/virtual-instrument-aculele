@@ -786,16 +786,22 @@ private:
     void preparePiezoSaddleBank() noexcept;
     void updatePiezoSaddle(float stringImpedanceSum) noexcept;
 
-    struct OnePole
+    struct OnePoleCoefficients
     {
-        float state { 0.0f };
-        float previousInput { 0.0f };
         float delayedInputGain { 0.0f };
         float ratePole { 0.0f };
         bool remapped { false };
 
         void configureRate(float referencePole, double sampleRate) noexcept;
-        float process(float input, float coefficient) noexcept
+    };
+
+    template <typename Sample>
+    struct OnePoleState : OnePoleCoefficients
+    {
+        Sample state { 0 };
+        Sample previousInput { 0 };
+
+        Sample process(Sample input, float coefficient) noexcept
         {
             if (remapped)
             {
@@ -807,19 +813,22 @@ private:
             state = input + coefficient * (state - input);
             return state;
         }
-        void reset() noexcept { state = previousInput = 0.0f; }
+        void reset() noexcept { state = previousInput = Sample { 0 }; }
     };
 
-    struct SecondOrderAllpass : protocodus::dsp::filters::SecondOrderAllpass<float>
+    using OnePole = OnePoleState<float>;
+    using StringLossShelf = OnePoleState<double>;
+
+    struct SecondOrderAllpass : protocodus::dsp::filters::SecondOrderAllpass<double>
     {
-        float process(float input, float a1, float a2) noexcept
+        double process(double input, float a1, float a2) noexcept
         {
             // H(1)=1: a constant travelling potential is an arbitrary
             // displacement reference, even while dispersion is retuned.
             // The inherited difference form keeps that invariant exact in
-            // float, and its < 1e-20f state flush (~-400 dB, well below float
-            // rounding noise and idle flush) prevents feedback subnormals.
-            return Process(input, a1, a2);
+            // double precision, and its < 1e-100 state flush prevents feedback
+            // subnormals.
+            return Process(input, static_cast<double>(a1), static_cast<double>(a2));
         }
         void reset() noexcept { Reset(); }
     };
@@ -922,10 +931,10 @@ private:
         float bendingLossGain { 1.0f };
         float bendingLossA1 { 0.0f };
         float bendingLossA2 { 0.0f };
-        float bendingLossX1 { 0.0f };
-        float bendingLossX2 { 0.0f };
-        float bendingLossY1 { 0.0f };
-        float bendingLossY2 { 0.0f };
+        double bendingLossX1 { 0.0 };
+        double bendingLossX2 { 0.0 };
+        double bendingLossY1 { 0.0 };
+        double bendingLossY2 { 0.0 };
         // Its viscous-air loss (constantLossSection in AculeleEngine.cpp), in cascade:
         // (g + n1 z^-1 + n2 z^-2) / (1 + a1 z^-1 + a2 z^-2), unit gain at
         // DC, run in the same exact form. Inactive leaves the loop exactly as
@@ -937,10 +946,10 @@ private:
         float constantLossA2 { 0.0f };
         float constantLossN1 { 0.0f };
         float constantLossN2 { 0.0f };
-        float constantLossX1 { 0.0f };
-        float constantLossX2 { 0.0f };
-        float constantLossY1 { 0.0f };
-        float constantLossY2 { 0.0f };
+        double constantLossX1 { 0.0 };
+        double constantLossX2 { 0.0 };
+        double constantLossY1 { 0.0 };
+        double constantLossY2 { 0.0 };
         // A discrete refret/retune changes intrinsic sections over the same
         // one-roundtrip physical transition as its feedback loss. Histories
         // stay intact; target revisions retain a finite completion deadline.
@@ -952,14 +961,14 @@ private:
         IntrinsicCoefficients intrinsicCoefficientTarget {};
         IntrinsicCoefficients intrinsicCoefficientStep {};
         int intrinsicCoefficientSamples { 0 };
-        OnePole broadLossFilter {};
-        OnePole lossFilter {};
+        StringLossShelf broadLossFilter {};
+        StringLossShelf lossFilter {};
         SecondOrderAllpass dispersion {};
         SecondOrderAllpass secondDispersion {};
         SecondOrderAllpass thirdDispersion {};
         // The fractional-delay allpass's state: its two previous outputs.
-        float allpassY1 { 0.0f };
-        float allpassY2 { 0.0f };
+        double allpassY1 { 0.0 };
+        double allpassY2 { 0.0 };
         // Its coefficients for the last fraction read: once a delay has
         // slewed to its target the fraction repeats, and the two double
         // divisions that design it give the same coefficients again.
@@ -1025,13 +1034,14 @@ private:
         void setIntrinsicCoefficients(const IntrinsicCoefficients& target,
                                       bool transition,
                                       int transitionSamples = 0) noexcept;
+        void resetFilterStates() noexcept;
         void reset() noexcept;
         // The wave and every filter's memory of it to exact rest. What the
         // loop is - its delay, losses, dispersion, hand contact and their
         // transitions - stays (processIdleFlush).
         void settle() noexcept;
         void setCurrentDelay(float samples) noexcept;
-        [[nodiscard]] ACULELE_ALWAYS_INLINE float readDelay(float samples) noexcept;
+        [[nodiscard]] ACULELE_ALWAYS_INLINE double readDelay(float samples) noexcept;
         void advanceIntrinsicCoefficients() noexcept;
         // Switches the second dispersion section in or out under a sounding
         // wave (see its definition).
@@ -1056,7 +1066,7 @@ private:
         // called instead, four times per string per sample, it cost about a
         // tenth of the engine there, and inlining gains a few percent on the
         // host, which never did.
-        ACULELE_ALWAYS_INLINE float advanceDelayAndRead(
+        ACULELE_ALWAYS_INLINE double advanceDelayAndRead(
             float delaySmoothing) noexcept;
         ACULELE_ALWAYS_INLINE void advanceReleaseGain(float releaseGain) noexcept;
         ACULELE_ALWAYS_INLINE float advance(float delaySmoothing,
@@ -1161,6 +1171,7 @@ private:
         bool silent { true };
         std::array<BridgeMode, bridgeModeCount + 1> modes {};
 
+        void resetFilterStates() noexcept;
         void reset() noexcept;
         void process(const BridgeDrive& drive) noexcept;
         // The same, with the mobility crossfading from `fading`'s modes to
@@ -2118,7 +2129,12 @@ private:
     void writePickRelease(StringLoop& loop, int length, float height,
                           float position, float aperture, int modes,
                           float releaseShare, double slipPole,
-                          float referenceDelay, float period) noexcept;
+                          float referenceDelay, float period,
+                          double bendingWidth = 0.0) noexcept;
+    void applyPickBendingCompliance(StringLoop& loop, int length, float height,
+                                    float position, float aperture,
+                                    double width, double slipPole,
+                                    float period) noexcept;
     double plectrumSlipPole(const Voice& voice, float releasedAmplitude,
                             float heldDistance, float soundingLength,
                             float scaleLength, float edgeRadius) const noexcept;
@@ -2128,6 +2144,9 @@ private:
     void releaseOverPeriod(StringLoop& loop, int length, float period,
                            double slipPole, double unslipPole = 0.0,
                            bool keepSpread = false) noexcept;
+    static void warmLoopFromPeriodicChange(StringLoop& loop, int length,
+                                           const float* change, int n,
+                                           float* reads) noexcept;
     int slipFrameLength(int length, float period) const noexcept;
     void resetSoundState() noexcept;
     struct VoiceBend
@@ -2359,6 +2378,7 @@ private:
 
         void prepare(double hostRate, bool directionalReflections = false,
                      bool correctedRateConversion = false) noexcept;
+        void resetFilterStates() noexcept;
         void reset() noexcept;
         void resetConverter() noexcept;
         void process(float input, float& left, float& right) noexcept;

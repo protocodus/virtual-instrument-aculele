@@ -15,6 +15,7 @@
 #include "StudioCaptureData.h"
 #include "StudioCaptureLoudnessData.h"
 #include "PlayerBodyLoading.h"
+#include "PickBendingProfile.h"
 
 // 1 restores Acustra's guitar capture contour (guitarCaptureContour below).
 #ifndef ACULELE_GUITAR_CAPTURE_CONTOUR
@@ -3214,8 +3215,8 @@ float AculeleEngine::registeredPluckAperture(
         * static_cast<float>(math::Pow(referenceDelay / boundedLength, exponent));
 }
 
-void AculeleEngine::OnePole::configureRate(float referencePole,
-                                           double sampleRate) noexcept
+void AculeleEngine::OnePoleCoefficients::configureRate(float referencePole,
+                                                       double sampleRate) noexcept
 {
     remapped = sampleRate != 48000.0;
     if (!remapped)
@@ -3268,6 +3269,25 @@ void AculeleEngine::StringLoop::retireThirdDispersion() noexcept
     targetDelay += 2.0f;
 }
 
+void AculeleEngine::StringLoop::resetFilterStates() noexcept
+{
+    allpassY1 = 0.0;
+    allpassY2 = 0.0;
+    broadLossFilter.reset();
+    lossFilter.reset();
+    bendingLossX1 = 0.0;
+    bendingLossX2 = 0.0;
+    bendingLossY1 = 0.0;
+    bendingLossY2 = 0.0;
+    constantLossX1 = 0.0;
+    constantLossX2 = 0.0;
+    constantLossY1 = 0.0;
+    constantLossY2 = 0.0;
+    dispersion.reset();
+    secondDispersion.reset();
+    thirdDispersion.reset();
+}
+
 void AculeleEngine::StringLoop::reset() noexcept
 {
     // Nothing is left sounding to hand over.
@@ -3278,24 +3298,10 @@ void AculeleEngine::StringLoop::reset() noexcept
     delay.fill(0.0f);
     writeIndex = 0;
     setCurrentDelay(currentDelay);
-    allpassY1 = 0.0f;
-    allpassY2 = 0.0f;
+    resetFilterStates();
     readDelayValid = false;
-    broadLossFilter.reset();
-    lossFilter.reset();
-    bendingLossX1 = 0.0f;
-    bendingLossX2 = 0.0f;
-    bendingLossY1 = 0.0f;
-    bendingLossY2 = 0.0f;
     bendingLossSeed = false;
-    constantLossX1 = 0.0f;
-    constantLossX2 = 0.0f;
-    constantLossY1 = 0.0f;
-    constantLossY2 = 0.0f;
     constantLossSeed = false;
-    dispersion.reset();
-    secondDispersion.reset();
-    thirdDispersion.reset();
     secondDispersionZeroHistory = thirdDispersionZeroHistory = 0;
     bridgeDerivative.reset();
     derivativeNeedsPriming = true;
@@ -3394,14 +3400,7 @@ int AculeleEngine::StringLoop::captureFrom(const StringLoop& other,
 void AculeleEngine::StringLoop::settle() noexcept
 {
     delay.fill(0.0f);
-    allpassY1 = allpassY2 = 0.0f;
-    broadLossFilter.reset();
-    lossFilter.reset();
-    bendingLossX1 = bendingLossX2 = bendingLossY1 = bendingLossY2 = 0.0f;
-    constantLossX1 = constantLossX2 = constantLossY1 = constantLossY2 = 0.0f;
-    dispersion.reset();
-    secondDispersion.reset();
-    thirdDispersion.reset();
+    resetFilterStates();
     bridgeDerivative.reset();
     // A hand still on the string keeps its contact; what it remembers of
     // the wave goes with the wave.
@@ -3566,7 +3565,7 @@ float AculeleEngine::FixedDerivative::processAcrossStep(
 }
 
 ACULELE_FORCED_INLINE_BEGIN
-ACULELE_FORCED_INLINE float AculeleEngine::StringLoop::readDelay(float samples) noexcept
+ACULELE_FORCED_INLINE double AculeleEngine::StringLoop::readDelay(float samples) noexcept
 {
     const auto sampleBits = math::BitsOf(samples);
     if (!readDelayValid || sampleBits != readDelayBits)
@@ -3590,8 +3589,8 @@ ACULELE_FORCED_INLINE float AculeleEngine::StringLoop::readDelay(float samples) 
     const int whole = readDelayWhole;
     const float* const data = delay.data();
     const unsigned mask = static_cast<unsigned>(delay.size()) - 1u;
-    const unsigned idx0 = static_cast<unsigned>(writeIndex - whole) & mask;
     float s0, s1, s2;
+    const unsigned idx0 = static_cast<unsigned>(writeIndex - whole) & mask;
     if (idx0 >= 2u)
     {
         s2 = data[idx0 - 2u];
@@ -3606,25 +3605,25 @@ ACULELE_FORCED_INLINE float AculeleEngine::StringLoop::readDelay(float samples) 
     }
 
     // Second-order Thiran allpass, exactly lossless at every frequency (see
-    // delayAnchor). Direct form I: the only state is the two previous
-    // outputs, and the previous inputs are read from the line at whichever
-    // tap is current, so when a slewing delay crosses a band edge and moves
-    // the tap and the coefficients together, the filter's memory of its input
-    // is already the memory it would have had at the new tap - the transient
-    // elimination of Valimaki, Laakso and Mackenzie, "Elimination of
+    // delayAnchor). Direct form I in double precision: the only state is the
+    // two previous outputs, and the previous inputs are read from the line at
+    // whichever tap is current, so when a slewing delay crosses a band edge and
+    // moves the tap and the coefficients together, the filter's memory of its
+    // input is already the memory it would have had at the new tap - the
+    // transient elimination of Valimaki, Laakso and Mackenzie, "Elimination of
     // transients in time-varying allpass fractional delay filters with
     // application to digital waveguide modeling", ICMC 1995, 327-334, which
     // for a line-read section is exactly this signal-valued state.
-    const float first = thiranFirst;
-    const float second = thiranSecond;
+    const double first = thiranFirst;
+    const double second = thiranSecond;
     // H(1)=1: a constant travelling-wave potential is not string motion.
     // Pair equal input/history terms before multiplying, so that gauge is
     // preserved exactly even when the fractional coefficients or anchor
     // change. The expanded four-product form introduced rounding impulses
     // from its large cancelling terms during an otherwise quiet retune.
-    const float output = s2
-                       + first * (s1 - allpassY1)
-                       + second * (s0 - allpassY2);
+    const double output = static_cast<double>(s2)
+                        + first * (static_cast<double>(s1) - allpassY1)
+                        + second * (static_cast<double>(s0) - allpassY2);
     allpassY2 = allpassY1;
     allpassY1 = output;
     return output;
@@ -3702,16 +3701,18 @@ void AculeleEngine::StringLoop::switchLeadingDispersion(
             return delay[static_cast<std::size_t>(
                 wrapDelayIndex(writeIndex - samplesAgo))];
         };
-        const float first = thiranFirst;
-        const float second = thiranSecond;
-        float next = allpassY1;
-        float following = allpassY2;
+        const double first = thiranFirst;
+        const double second = thiranSecond;
+        double next = allpassY1;
+        double following = allpassY2;
         if (whole >= 2)
         {
-            next = at(whole + 2) + first * (at(whole + 1) - allpassY1)
-                 + second * (at(whole) - allpassY2);
-            following = at(whole + 1) + first * (at(whole) - next)
-                      + second * (at(whole - 1) - allpassY1);
+            next = static_cast<double>(at(whole + 2))
+                 + first * (static_cast<double>(at(whole + 1)) - allpassY1)
+                 + second * (static_cast<double>(at(whole)) - allpassY2);
+            following = static_cast<double>(at(whole + 1))
+                      + first * (static_cast<double>(at(whole)) - next)
+                      + second * (static_cast<double>(at(whole - 1)) - allpassY1);
         }
         section.x1 = following;
         section.x2 = next;
@@ -3768,7 +3769,7 @@ ACULELE_NOINLINE void AculeleEngine::StringLoop::advanceIntrinsicCoefficients() 
 }
 
 ACULELE_FORCED_INLINE_BEGIN
-ACULELE_FORCED_INLINE float AculeleEngine::StringLoop::advanceDelayAndRead(
+ACULELE_FORCED_INLINE double AculeleEngine::StringLoop::advanceDelayAndRead(
     float delaySmoothing) noexcept
 {
     // A float follower's increment rounds to zero while a physically
@@ -3842,7 +3843,7 @@ ACULELE_FORCED_INLINE float AculeleEngine::StringLoop::advance(float delaySmooth
     }
     if (intrinsicCoefficientSamples > 0)
         advanceIntrinsicCoefficients();
-    float delayed = advanceDelayAndRead(delaySmoothing);
+    double delayed = advanceDelayAndRead(delaySmoothing);
     if (thirdDispersionActive)
         delayed = thirdDispersion.process(delayed, thirdDispersionA1,
                                           thirdDispersionA2);
@@ -3859,15 +3860,15 @@ ACULELE_FORCED_INLINE float AculeleEngine::StringLoop::advance(float delaySmooth
         ? std::min(2, secondDispersionZeroHistory + 1) : 0;
     // The broad shelf is retired (configureVoice): with its mix at zero the
     // wave passes it exactly and its one-pole is not run.
-    float reflected = delayed;
+    double reflected = delayed;
     if (broadLossMix != 0.0f)
     {
-        const float broad = broadLossFilter.process(
+        const double broad = broadLossFilter.process(
             delayed, broadLossCoefficient);
-        reflected += broadLossMix * (broad - delayed);
+        reflected += static_cast<double>(broadLossMix) * (broad - delayed);
     }
-    const float low = lossFilter.process(reflected, lowpassCoefficient);
-    reflected += highLossMix * (low - reflected);
+    const double low = lossFilter.process(reflected, lowpassCoefficient);
+    reflected += static_cast<double>(highLossMix) * (low - reflected);
     if (bendingLossActive)
     {
         if (bendingLossSeed)
@@ -3875,7 +3876,7 @@ ACULELE_FORCED_INLINE float AculeleEngine::StringLoop::advance(float delaySmooth
             // The section's rest state for the wave it meets: a held input,
             // no difference, nothing taken from it.
             bendingLossX1 = reflected;
-            bendingLossX2 = bendingLossY1 = bendingLossY2 = 0.0f;
+            bendingLossX2 = bendingLossY1 = bendingLossY2 = 0.0;
             bendingLossSeed = false;
         }
         // g / A(z) as 1 - (1 - z^-1)(g0 - a2 z^-1) / A(z), g0 = 1 - g: the
@@ -3883,10 +3884,11 @@ ACULELE_FORCED_INLINE float AculeleEngine::StringLoop::advance(float delaySmooth
         // rounding of g = 1 + a1 + a2. At the highest host rates its poles
         // close on z = 1 and g falls under 0.01, where rounding the sum alone
         // put the direct form's gain at DC 4e-6 above one at 768 kHz.
-        const float difference = reflected - bendingLossX1;
-        const float taken = (1.0f - bendingLossGain) * difference
-            - bendingLossA2 * bendingLossX2
-            - bendingLossA1 * bendingLossY1 - bendingLossA2 * bendingLossY2;
+        const double difference = reflected - bendingLossX1;
+        const double taken = static_cast<double>(1.0f - bendingLossGain) * difference
+            - static_cast<double>(bendingLossA2) * bendingLossX2
+            - static_cast<double>(bendingLossA1) * bendingLossY1
+            - static_cast<double>(bendingLossA2) * bendingLossY2;
         bendingLossX1 = reflected;
         bendingLossX2 = difference;
         bendingLossY2 = bendingLossY1;
@@ -3900,16 +3902,17 @@ ACULELE_FORCED_INLINE float AculeleEngine::StringLoop::advance(float delaySmooth
             // The section's rest state for the wave it meets: a held input,
             // no difference, nothing taken from it.
             constantLossX1 = reflected;
-            constantLossX2 = constantLossY1 = constantLossY2 = 0.0f;
+            constantLossX2 = constantLossY1 = constantLossY2 = 0.0;
             constantLossSeed = false;
         }
         // H = 1 - (1 - z^-1)(g0 + g1 z^-1) / A(z) (constantLossSection): the
         // part taken from the wave is driven by its first difference, so the
         // section passes DC exactly whatever the coefficients' rounding.
-        const float difference = reflected - constantLossX1;
-        const float taken = (1.0f - constantLossGain) * difference
-            + (constantLossN2 - constantLossA2) * constantLossX2
-            - constantLossA1 * constantLossY1 - constantLossA2 * constantLossY2;
+        const double difference = reflected - constantLossX1;
+        const double taken = static_cast<double>(1.0f - constantLossGain) * difference
+            + static_cast<double>(constantLossN2 - constantLossA2) * constantLossX2
+            - static_cast<double>(constantLossA1) * constantLossY1
+            - static_cast<double>(constantLossA2) * constantLossY2;
         constantLossX1 = reflected;
         constantLossX2 = difference;
         constantLossY2 = constantLossY1;
@@ -3918,7 +3921,8 @@ ACULELE_FORCED_INLINE float AculeleEngine::StringLoop::advance(float delaySmooth
     }
     reflected = dispersion.process(reflected, dispersionA1, dispersionA2);
     advanceReleaseGain(releaseGain);
-    return reflected * loopGain * appliedReleaseGain;
+    return static_cast<float>(reflected * static_cast<double>(loopGain)
+                              * static_cast<double>(appliedReleaseGain));
 }
 
 ACULELE_FORCED_INLINE void AculeleEngine::StringLoop::advancePair(
@@ -3941,82 +3945,93 @@ ACULELE_FORCED_INLINE void AculeleEngine::StringLoop::advancePair(
         && normal.constantLossActive == parallel.constantLossActive
         && normal.lossFilter.remapped == parallel.lossFilter.remapped)
     {
-        typedef float Float2 __attribute__((vector_size(8), aligned(4), may_alias));
+        using Double2 = math::Double2;
         const auto allpass = [] (SecondOrderAllpass& s0, SecondOrderAllpass& s1,
-                                 Float2 input, Float2 a1, Float2 a2) noexcept
+                                 Double2 input, float a10, float a11,
+                                 float a20, float a21) noexcept
         {
-            const Float2 x1 = { s0.x1, s1.x1 };
-            const Float2 x2 = { s0.x2, s1.x2 };
-            const Float2 y1 = { s0.y1, s1.y1 };
-            const Float2 y2 = { s0.y2, s1.y2 };
-            const Float2 output = x2 + a1 * (x1 - y1) + a2 * (input - y2);
+            const Double2 a1 = Double2::Of(static_cast<double>(a10), static_cast<double>(a11));
+            const Double2 a2 = Double2::Of(static_cast<double>(a20), static_cast<double>(a21));
+            const Double2 x1 = Double2::Of(s0.x1, s1.x1);
+            const Double2 x2 = Double2::Of(s0.x2, s1.x2);
+            const Double2 y1 = Double2::Of(s0.y1, s1.y1);
+            const Double2 y2 = Double2::Of(s0.y2, s1.y2);
+            const Double2 output = math::MulAdd(
+                math::MulAdd(x2, x1 - y1, a1), input - y2, a2);
             s0.x2 = x1[0];
             s1.x2 = x1[1];
             s0.x1 = input[0];
             s1.x1 = input[1];
             s0.y2 = y1[0];
             s1.y2 = y1[1];
-            s0.y1 = output[0];
-            s1.y1 = output[1];
+            const Double2 flushed = math::FlushDenormal(output);
+            s0.y1 = flushed[0];
+            s1.y1 = flushed[1];
             return output;
         };
 
-        Float2 delayed = { normal.advanceDelayAndRead(delaySmoothing),
-                           parallel.advanceDelayAndRead(delaySmoothing) };
+        Double2 delayed = Double2::Of(normal.advanceDelayAndRead(delaySmoothing),
+                                      parallel.advanceDelayAndRead(delaySmoothing));
         if (normal.thirdDispersionActive)
             delayed = allpass(
                 normal.thirdDispersion, parallel.thirdDispersion, delayed,
-                Float2 { normal.thirdDispersionA1, parallel.thirdDispersionA1 },
-                Float2 { normal.thirdDispersionA2, parallel.thirdDispersionA2 });
+                normal.thirdDispersionA1, parallel.thirdDispersionA1,
+                normal.thirdDispersionA2, parallel.thirdDispersionA2);
         if (normal.secondDispersionActive)
             delayed = allpass(
                 normal.secondDispersion, parallel.secondDispersion, delayed,
-                Float2 { normal.secondDispersionA1, parallel.secondDispersionA1 },
-                Float2 { normal.secondDispersionA2, parallel.secondDispersionA2 });
+                normal.secondDispersionA1, parallel.secondDispersionA1,
+                normal.secondDispersionA2, parallel.secondDispersionA2);
         normal.thirdDispersionZeroHistory = 0;
         parallel.thirdDispersionZeroHistory = 0;
         normal.secondDispersionZeroHistory = 0;
         parallel.secondDispersionZeroHistory = 0;
 
-        Float2 reflected = delayed;
-        Float2 lowState = { normal.lossFilter.state, parallel.lossFilter.state };
+        Double2 reflected = delayed;
+        Double2 lowState = Double2::Of(normal.lossFilter.state, parallel.lossFilter.state);
         if (normal.lossFilter.remapped)
         {
-            const Float2 prev = { normal.lossFilter.previousInput,
-                                  parallel.lossFilter.previousInput };
-            const Float2 ratePole = { normal.lossFilter.ratePole,
-                                      parallel.lossFilter.ratePole };
-            const Float2 delayedGain = { normal.lossFilter.delayedInputGain,
-                                         parallel.lossFilter.delayedInputGain };
-            lowState = reflected + ratePole * (lowState - reflected)
-                     + delayedGain * (prev - reflected);
+            const Double2 prev = Double2::Of(normal.lossFilter.previousInput,
+                                             parallel.lossFilter.previousInput);
+            const Double2 ratePole = Double2::Of(static_cast<double>(normal.lossFilter.ratePole),
+                                                 static_cast<double>(parallel.lossFilter.ratePole));
+            const Double2 delayedGain = Double2::Of(static_cast<double>(normal.lossFilter.delayedInputGain),
+                                                    static_cast<double>(parallel.lossFilter.delayedInputGain));
+            lowState = math::MulAdd(
+                math::MulAdd(reflected, lowState - reflected, ratePole),
+                prev - reflected, delayedGain);
             normal.lossFilter.previousInput = reflected[0];
             parallel.lossFilter.previousInput = reflected[1];
         }
         else
         {
-            const Float2 coeff = { normal.lowpassCoefficient,
-                                   parallel.lowpassCoefficient };
-            lowState = reflected + coeff * (lowState - reflected);
+            const Double2 coeff = Double2::Of(static_cast<double>(normal.lowpassCoefficient),
+                                              static_cast<double>(parallel.lowpassCoefficient));
+            lowState = math::MulAdd(reflected, lowState - reflected, coeff);
         }
         normal.lossFilter.state = lowState[0];
         parallel.lossFilter.state = lowState[1];
-        const Float2 highMix = { normal.highLossMix, parallel.highLossMix };
-        reflected += highMix * (lowState - reflected);
+        const Double2 highMix = Double2::Of(static_cast<double>(normal.highLossMix),
+                                            static_cast<double>(parallel.highLossMix));
+        reflected = math::MulAdd(reflected, lowState - reflected, highMix);
 
-        constexpr Float2 one = { 1.0f, 1.0f };
         if (normal.bendingLossActive)
         {
-            const Float2 bx1 = { normal.bendingLossX1, parallel.bendingLossX1 };
-            const Float2 bx2 = { normal.bendingLossX2, parallel.bendingLossX2 };
-            const Float2 by1 = { normal.bendingLossY1, parallel.bendingLossY1 };
-            const Float2 by2 = { normal.bendingLossY2, parallel.bendingLossY2 };
-            const Float2 bgain = { normal.bendingLossGain, parallel.bendingLossGain };
-            const Float2 ba1 = { normal.bendingLossA1, parallel.bendingLossA1 };
-            const Float2 ba2 = { normal.bendingLossA2, parallel.bendingLossA2 };
-            const Float2 difference = reflected - bx1;
-            const Float2 taken = (one - bgain) * difference
-                - ba2 * bx2 - ba1 * by1 - ba2 * by2;
+            const Double2 bx1 = Double2::Of(normal.bendingLossX1, parallel.bendingLossX1);
+            const Double2 bx2 = Double2::Of(normal.bendingLossX2, parallel.bendingLossX2);
+            const Double2 by1 = Double2::Of(normal.bendingLossY1, parallel.bendingLossY1);
+            const Double2 by2 = Double2::Of(normal.bendingLossY2, parallel.bendingLossY2);
+            const Double2 bg0 = Double2::Of(static_cast<double>(1.0f - normal.bendingLossGain),
+                                            static_cast<double>(1.0f - parallel.bendingLossGain));
+            const Double2 ba1 = Double2::Of(static_cast<double>(normal.bendingLossA1),
+                                            static_cast<double>(parallel.bendingLossA1));
+            const Double2 ba2 = Double2::Of(static_cast<double>(normal.bendingLossA2),
+                                            static_cast<double>(parallel.bendingLossA2));
+            const Double2 difference = reflected - bx1;
+            Double2 taken = difference * bg0;
+            taken = math::MulSub(taken, bx2, ba2);
+            taken = math::MulSub(taken, by1, ba1);
+            taken = math::MulSub(taken, by2, ba2);
             normal.bendingLossX1 = reflected[0];
             parallel.bendingLossX1 = reflected[1];
             normal.bendingLossX2 = difference[0];
@@ -4029,17 +4044,23 @@ ACULELE_FORCED_INLINE void AculeleEngine::StringLoop::advancePair(
         }
         if (normal.constantLossActive)
         {
-            const Float2 cx1 = { normal.constantLossX1, parallel.constantLossX1 };
-            const Float2 cx2 = { normal.constantLossX2, parallel.constantLossX2 };
-            const Float2 cy1 = { normal.constantLossY1, parallel.constantLossY1 };
-            const Float2 cy2 = { normal.constantLossY2, parallel.constantLossY2 };
-            const Float2 cgain = { normal.constantLossGain, parallel.constantLossGain };
-            const Float2 ca1 = { normal.constantLossA1, parallel.constantLossA1 };
-            const Float2 ca2 = { normal.constantLossA2, parallel.constantLossA2 };
-            const Float2 cn2 = { normal.constantLossN2, parallel.constantLossN2 };
-            const Float2 difference = reflected - cx1;
-            const Float2 taken = (one - cgain) * difference
-                + (cn2 - ca2) * cx2 - ca1 * cy1 - ca2 * cy2;
+            const Double2 cx1 = Double2::Of(normal.constantLossX1, parallel.constantLossX1);
+            const Double2 cx2 = Double2::Of(normal.constantLossX2, parallel.constantLossX2);
+            const Double2 cy1 = Double2::Of(normal.constantLossY1, parallel.constantLossY1);
+            const Double2 cy2 = Double2::Of(normal.constantLossY2, parallel.constantLossY2);
+            const Double2 cg0 = Double2::Of(static_cast<double>(1.0f - normal.constantLossGain),
+                                            static_cast<double>(1.0f - parallel.constantLossGain));
+            const Double2 ca1 = Double2::Of(static_cast<double>(normal.constantLossA1),
+                                            static_cast<double>(parallel.constantLossA1));
+            const Double2 ca2 = Double2::Of(static_cast<double>(normal.constantLossA2),
+                                            static_cast<double>(parallel.constantLossA2));
+            const Double2 cn2 = Double2::Of(static_cast<double>(normal.constantLossN2),
+                                            static_cast<double>(parallel.constantLossN2));
+            const Double2 difference = reflected - cx1;
+            Double2 taken = difference * cg0;
+            taken = math::MulAdd(taken, cx2, cn2 - ca2);
+            taken = math::MulSub(taken, cy1, ca1);
+            taken = math::MulSub(taken, cy2, ca2);
             normal.constantLossX1 = reflected[0];
             parallel.constantLossX1 = reflected[1];
             normal.constantLossX2 = difference[0];
@@ -4052,16 +4073,17 @@ ACULELE_FORCED_INLINE void AculeleEngine::StringLoop::advancePair(
         }
         reflected = allpass(
             normal.dispersion, parallel.dispersion, reflected,
-            Float2 { normal.dispersionA1, parallel.dispersionA1 },
-            Float2 { normal.dispersionA2, parallel.dispersionA2 });
+            normal.dispersionA1, parallel.dispersionA1,
+            normal.dispersionA2, parallel.dispersionA2);
         normal.advanceReleaseGain(releaseGain);
         parallel.advanceReleaseGain(releaseGain);
-        const Float2 gains = { normal.loopGain, parallel.loopGain };
-        const Float2 release = { normal.appliedReleaseGain,
-                                 parallel.appliedReleaseGain };
-        const Float2 scaled = reflected * gains * release;
-        normalOut = scaled[0];
-        parallelOut = scaled[1];
+        const Double2 gains = Double2::Of(static_cast<double>(normal.loopGain),
+                                          static_cast<double>(parallel.loopGain));
+        const Double2 release = Double2::Of(static_cast<double>(normal.appliedReleaseGain),
+                                            static_cast<double>(parallel.appliedReleaseGain));
+        const Double2 scaled = (reflected * gains) * release;
+        normalOut = static_cast<float>(scaled[0]);
+        parallelOut = static_cast<float>(scaled[1]);
         return;
     }
 #endif
@@ -4088,19 +4110,19 @@ void AculeleEngine::StringLoop::warmSections(const float* reads,
     // two outputs, which these reads stand in for.
     for (int index = 0; index < count; ++index)
     {
-        float delayed = reads[index];
+        double delayed = static_cast<double>(reads[index]);
         if (thirdDispersionActive)
             delayed = thirdDispersion.process(delayed, thirdDispersionA1,
                                               thirdDispersionA2);
         if (secondDispersionActive)
             delayed = secondDispersion.process(delayed, secondDispersionA1,
                                                secondDispersionA2);
-        float reflected = delayed;
+        double reflected = delayed;
         if (broadLossMix != 0.0f)
-            reflected += broadLossMix * (broadLossFilter.process(
+            reflected += static_cast<double>(broadLossMix) * (broadLossFilter.process(
                 delayed, broadLossCoefficient) - delayed);
-        const float low = lossFilter.process(reflected, lowpassCoefficient);
-        reflected += highLossMix * (low - reflected);
+        const double low = lossFilter.process(reflected, lowpassCoefficient);
+        reflected += static_cast<double>(highLossMix) * (low - reflected);
         // A section the configuration just switched on would seed itself
         // on the first advance() and discard what is warmed here, so it
         // seeds now, as advance() does, from the first wave it meets.
@@ -4109,13 +4131,14 @@ void AculeleEngine::StringLoop::warmSections(const float* reads,
             if (bendingLossSeed)
             {
                 bendingLossX1 = reflected;
-                bendingLossX2 = bendingLossY1 = bendingLossY2 = 0.0f;
+                bendingLossX2 = bendingLossY1 = bendingLossY2 = 0.0;
                 bendingLossSeed = false;
             }
-            const float difference = reflected - bendingLossX1;
-            const float taken = (1.0f - bendingLossGain) * difference
-                - bendingLossA2 * bendingLossX2
-                - bendingLossA1 * bendingLossY1 - bendingLossA2 * bendingLossY2;
+            const double difference = reflected - bendingLossX1;
+            const double taken = static_cast<double>(1.0f - bendingLossGain) * difference
+                - static_cast<double>(bendingLossA2) * bendingLossX2
+                - static_cast<double>(bendingLossA1) * bendingLossY1
+                - static_cast<double>(bendingLossA2) * bendingLossY2;
             bendingLossX1 = reflected;
             bendingLossX2 = difference;
             bendingLossY2 = bendingLossY1;
@@ -4127,13 +4150,14 @@ void AculeleEngine::StringLoop::warmSections(const float* reads,
             if (constantLossSeed)
             {
                 constantLossX1 = reflected;
-                constantLossX2 = constantLossY1 = constantLossY2 = 0.0f;
+                constantLossX2 = constantLossY1 = constantLossY2 = 0.0;
                 constantLossSeed = false;
             }
-            const float difference = reflected - constantLossX1;
-            const float taken = (1.0f - constantLossGain) * difference
-                + (constantLossN2 - constantLossA2) * constantLossX2
-                - constantLossA1 * constantLossY1 - constantLossA2 * constantLossY2;
+            const double difference = reflected - constantLossX1;
+            const double taken = static_cast<double>(1.0f - constantLossGain) * difference
+                + static_cast<double>(constantLossN2 - constantLossA2) * constantLossX2
+                - static_cast<double>(constantLossA1) * constantLossY1
+                - static_cast<double>(constantLossA2) * constantLossY2;
             constantLossX1 = reflected;
             constantLossX2 = difference;
             constantLossY2 = constantLossY1;
@@ -4144,15 +4168,16 @@ void AculeleEngine::StringLoop::warmSections(const float* reads,
     }
     if (count >= 2)
     {
-        allpassY2 = reads[count - 2];
-        allpassY1 = reads[count - 1];
+        allpassY2 = static_cast<double>(reads[count - 2]);
+        allpassY1 = static_cast<double>(reads[count - 1]);
     }
 }
 
 void AculeleEngine::StringLoop::addSectionStates(const StringLoop& other,
                                                  float gain) noexcept
 {
-    const auto add = [gain] (float& to, float from) { to += gain * from; };
+    const double g = static_cast<double>(gain);
+    const auto add = [g] (double& to, double from) { to += g * from; };
     add(allpassY1, other.allpassY1);
     add(allpassY2, other.allpassY2);
     add(broadLossFilter.state, other.broadLossFilter.state);
@@ -5082,32 +5107,33 @@ void AculeleEngine::applyDiscreteParameters(bool force) noexcept
 
 void AculeleEngine::scaleStoredWaves(Voice& voice, float gain) noexcept
 {
+    const double g = static_cast<double>(gain);
     for (auto& loop : voice.loops)
     {
         for (auto& sample : loop.delay)
             sample *= gain;
-        loop.bendingLossX1 *= gain;
-        loop.bendingLossX2 *= gain;
-        loop.bendingLossY1 *= gain;
-        loop.bendingLossY2 *= gain;
-        loop.constantLossX1 *= gain;
-        loop.constantLossX2 *= gain;
-        loop.constantLossY1 *= gain;
-        loop.constantLossY2 *= gain;
-        loop.allpassY1 *= gain;
-        loop.allpassY2 *= gain;
+        loop.bendingLossX1 *= g;
+        loop.bendingLossX2 *= g;
+        loop.bendingLossY1 *= g;
+        loop.bendingLossY2 *= g;
+        loop.constantLossX1 *= g;
+        loop.constantLossX2 *= g;
+        loop.constantLossY1 *= g;
+        loop.constantLossY2 *= g;
+        loop.allpassY1 *= g;
+        loop.allpassY2 *= g;
         for (auto* filter : { &loop.broadLossFilter, &loop.lossFilter })
         {
-            filter->state *= gain;
-            filter->previousInput *= gain;
+            filter->state *= g;
+            filter->previousInput *= g;
         }
         for (auto* section : { &loop.dispersion, &loop.secondDispersion,
                                &loop.thirdDispersion })
         {
-            section->x1 *= gain;
-            section->x2 *= gain;
-            section->y1 *= gain;
-            section->y2 *= gain;
+            section->x1 *= g;
+            section->x2 *= g;
+            section->y1 *= g;
+            section->y2 *= g;
         }
         // What the junction read last from this loop moves with it.
         for (auto& value : loop.bridgeDerivative.history)
@@ -8760,13 +8786,17 @@ void AculeleEngine::initialisePluck(Voice& voice, int stringIndex,
             currentReferenceLength,
             physicalCalibration_.apertureRegisterExponent)
             * (0.648f / scaleLength);
+        const double bendingWidth = pick && modes == 1 && voice.dispersionDesignInharmonicity > 0.0f
+            ? math::Sqrt(static_cast<double>(voice.dispersionDesignInharmonicity))
+                * static_cast<double>(frameScale) / (2.0 * piDouble)
+            : 0.0;
         if (releaseShare > 0.0f)
         {
             writePickRelease(loop, length, releasedAmplitude * polarisationGain * nailShareGain,
                              localPosition, aperture, modes, releaseShare,
                              slipPole, voice.referencePickDelay[
                                  static_cast<std::size_t>(polarisation)],
-                             voice.contactPeriodSamples);
+                             voice.contactPeriodSamples, bendingWidth);
             continue;
         }
         const auto triangleAt = [localPosition] (double phase)
@@ -8929,6 +8959,11 @@ void AculeleEngine::initialisePluck(Voice& voice, int stringIndex,
                               fullSoftSlip ? 0.0 : unslipPole, true);
         else
             releaseOverPeriod(loop, length, voice.contactPeriodSamples, slipPole);
+        if (bendingWidth > 0.0)
+            applyPickBendingCompliance(loop, length,
+                releasedAmplitude * polarisationGain * nailShareGain,
+                localPosition, aperture, bendingWidth, slipPole,
+                voice.contactPeriodSamples);
     }
 
     if (merge)
@@ -10227,6 +10262,13 @@ void AculeleEngine::releaseOverPeriod(StringLoop& loop, int length, float period
             lineAt(sample) = frame[sample];
         change[sample] = frame[sample] - written;
     }
+    warmLoopFromPeriodicChange(loop, length, change, n, frame);
+}
+
+void AculeleEngine::warmLoopFromPeriodicChange(StringLoop& loop, int length,
+                                               const float* change, int n,
+                                               float* reads) noexcept
+{
     // The change is one period of a wave that has been going round: past
     // the line's end it is the sections' part, and then on round from the
     // line's start. The Thiran reads it at a fraction past the integer taps
@@ -10238,6 +10280,11 @@ void AculeleEngine::releaseOverPeriod(StringLoop& loop, int length, float period
     // Reading the change at whole samples instead put a click of up to
     // 27 dB over 0.4.34's above 6 kHz into soft notes whose fraction sat
     // near a band edge (A5 and G5 at velocity 28).
+    const auto lineAt = [&loop] (int sample) -> float&
+    {
+        return loop.delay[static_cast<std::size_t>(
+            maximumDelaySamples - sample - 1)];
+    };
     const auto history = [change, n] (int sample) { return change[sample % n]; };
     const float delayed = clamp(loop.currentDelay, 3.0f,
         static_cast<float>(static_cast<int>(loop.delay.size()) - 3));
@@ -10248,21 +10295,21 @@ void AculeleEngine::releaseOverPeriod(StringLoop& loop, int length, float period
                                  first, second);
     for (int sample = length; sample <= whole + 1; ++sample)
         lineAt(sample) = history(sample);
-    float* reads = frame;
-    float y1 = 0.0f;
-    float y2 = 0.0f;
+    double y1 = 0.0;
+    double y2 = 0.0;
     for (int ago = 2 * n; ago >= 1; --ago)
     {
         const int tap = whole - 1 + ago;
-        // Warm the same DC-exact recurrence the live readDelay uses.
-        const float output = history(tap + 2)
-            + static_cast<float>(first) * (history(tap + 1) - y1)
-            + static_cast<float>(second) * (history(tap) - y2);
+        // Warm the same DC-exact double-precision recurrence the live readDelay uses.
+        const double output = static_cast<double>(history(tap + 2))
+            + first * (static_cast<double>(history(tap + 1)) - y1)
+            + second * (static_cast<double>(history(tap)) - y2);
         y2 = y1;
         y1 = output;
         if (ago <= n)
-            reads[n - ago] = output;
+            reads[n - ago] = static_cast<float>(output);
     }
+    loop.resetFilterStates();
     loop.warmSections(reads, n);
 }
 
@@ -10285,7 +10332,8 @@ double AculeleEngine::gaussianReleaseStep(double argument,
 void AculeleEngine::writePickRelease(StringLoop& loop, int length, float height,
                                      float position, float aperture, int modes,
                                      float releaseShare, double slipPole,
-                                     float referenceDelay, float period) noexcept
+                                     float referenceDelay, float period,
+                                     double bendingWidth) noexcept
 {
     // As the shape's own bound (initialisePluck): p of the written line.
     // The reference grid below moves it (setApex) and puts it back.
@@ -10623,6 +10671,9 @@ void AculeleEngine::writePickRelease(StringLoop& loop, int length, float height,
         for (int sample = 1; sample <= length; ++sample)
             loop.delay[static_cast<std::size_t>(wrapDelayIndex(
                 loop.writeIndex - sample))] = frame(sample) - endpoint;
+        if (bendingWidth > 0.0)
+            applyPickBendingCompliance(loop, length, rest, p, aperture,
+                                       bendingWidth, 0.0, period);
         return;
     }
     const auto restFrame = [&] (int sample)
@@ -10659,6 +10710,71 @@ void AculeleEngine::writePickRelease(StringLoop& loop, int length, float height,
     for (int sample = 1; sample <= length; ++sample)
         loop.delay[static_cast<std::size_t>(wrapDelayIndex(
             loop.writeIndex - sample))] += humpFrame(sample) - humpEndpoint;
+    if (bendingWidth > 0.0)
+        applyPickBendingCompliance(loop, length, rest, p, aperture,
+                                   bendingWidth, slipPole, period);
+}
+
+void AculeleEngine::applyPickBendingCompliance(StringLoop& loop, int length,
+                                                 float height, float position,
+                                                 float aperture, double width,
+                                                 double slipPole,
+                                                 float period) noexcept
+{
+    if (!(width > 0.0) || length <= 0)
+        return;
+    const double p = position;
+    const double cornerA = 0.5 * p;
+    const double cornerB = 1.0 - 0.5 * p;
+    const double scale = -static_cast<double>(height) / (p * (1.0 - p));
+    const pickBending::Profile profile(
+        std::max(static_cast<double>(aperture), 1.0e-9), width);
+    const auto increment = [&] (int sample)
+    {
+        const double phase = static_cast<float>(sample - 1) / static_cast<float>(length)
+            - 0.5f * position;
+        return scale * (profile.corner(phase - cornerA) - profile.corner(phase - cornerB));
+    };
+    const double endpoint = increment(1);
+    for (int sample = 1; sample <= length; ++sample)
+        pickReleaseDisplacement_[static_cast<std::size_t>(sample - 1)]
+            = static_cast<float>(increment(sample) - endpoint);
+    if (!(slipPole > 0.0))
+    {
+        for (int sample = 1; sample <= length; ++sample)
+            loop.delay[static_cast<std::size_t>(wrapDelayIndex(
+                loop.writeIndex - sample))]
+                += pickReleaseDisplacement_[static_cast<std::size_t>(sample - 1)];
+        return;
+    }
+    const int n = slipFrameLength(length, period);
+    // releaseOverPeriod left rest's slip change in releaseSlipChange_.
+    // applyPickBendingCompliance only runs when bendingWidth > 0 (pick &&
+    // modes == 1), where unslipPole and spread normalisation are never used
+    // (both are gated on !pick), so releaseSlipChange_ holds the direct
+    // rest-release slip. pickReleaseVelocity_ is free after humpFrame was added.
+    for (int sample = 0; sample < n; ++sample)
+        pickReleaseVelocity_[static_cast<std::size_t>(sample)]
+            = releaseSlipChange_[static_cast<std::size_t>(sample)];
+    const auto bendingAt = [this] (int sample) -> float&
+    {
+        return pickReleaseDisplacement_[static_cast<std::size_t>(sample)];
+    };
+    float* frame = releaseSlipFrame_.data();
+    slipFrame(bendingAt, length, n, slipPole, 0.0, frame);
+    for (int sample = 1; sample <= length; ++sample)
+        loop.delay[static_cast<std::size_t>(wrapDelayIndex(
+            loop.writeIndex - sample))]
+            += frame[sample - 1];
+    float* change = releaseSlipChange_.data();
+    for (int sample = 0; sample < n; ++sample)
+    {
+        const float written = sample < length
+            ? pickReleaseDisplacement_[static_cast<std::size_t>(sample)] : 0.0f;
+        change[sample] = pickReleaseVelocity_[static_cast<std::size_t>(sample)]
+                       + (frame[sample] - written);
+    }
+    warmLoopFromPeriodicChange(loop, length, change, n, frame);
 }
 
 void AculeleEngine::freezeMemberPitchBend(Voice& voice) noexcept

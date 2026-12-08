@@ -5,6 +5,33 @@ the repository's `CLAUDE.md`, and the owner's product decisions. A choice made
 by ear is recorded as made by ear, never written up as though a measurement
 had settled it; an entry settled by a measurement says so and quotes it.
 
+## 2026-12-08 — pick bending compliance and double-precision waveguide filters, 0.4.74 (A/B/C set; adopted under the owner's standing rule, shipped subset not yet heard)
+
+**What was decided.** Whether to ship physical-modeling refinements ported from Acustra and Aculyre on top of `0.4.73`. Candidate **C** in the A/B/C listening set originally combined four changes (`PickBendingProfile`, `PolarizationRotation`, `FingerContact`, and `double`-precision waveguide filters). Following `CLAUDE.md`'s constant-sourcing limit (arbitrary or unmeasured constants do not ship), `PolarizationRotation` (`0.0018 * saddleLeverArm`) and `FingerContact` (unmeasured `2.15` / `0.056` / `0.010` hold durations) were withheld, and only the physics-derived, zero-arbitrary-constant changes ship in `0.4.74`:
+
+1. **`PickBendingProfile`** (`Source/DSP/PickBendingProfile.h`, from Acustra): adds the screened Green bending compliance correction $(1 - w^2\,d^2/d\phi^2)^{-1}$ with $w = \sqrt{B}\cdot\text{frameScale}/(2\pi)$ using `voice.dispersionDesignInharmonicity` in `writePickRelease` / `applyPickBendingCompliance` whenever `pick && modes == 1` (i.e., `PickingTechnique::Pick` and fingernail strokes — Finger nails, Strum downstrokes, and Thumb upstrokes — on non-harmonic plucks), rounding the stiff string's release kink without changing release velocity or total static saddle reaction while preserving `releaseOverPeriod` / `warmSections`.
+2. **`double`-precision waveguide filters** (`Source/DSP/AculeleEngine.h`, `Source/DSP/AculeleEngine.cpp`, and `Tests/DispersionStateTests.cpp`): upgrades `StringLoop` loss shelves (`OnePoleState<double>` / `StringLossShelf`), dispersion allpasses (`SecondOrderAllpass<double>`), Thiran fractional-delay read (`readDelay`, `allpassY1`/`allpassY2`), `releaseOverPeriod` Thiran warming, and bending/constant-loss biquad states to `double` precision, with `Double2` SIMD in `StringLoop::advancePair`.
+
+**Letters and protocol note.** The earlier A/B/C listening set did **not** follow `CLAUDE.md`'s single-change / A-is-shipping convention: **A** (`0799426`) was the pre-`ProtocodusDSP` baseline, **B** (`3b1a29e`, `0.4.73`) was the actual shipping engine (`A - B` null `-116.11 dBFS`), and **C** combined all four changes above on *Tenor Fluorocarbon Fingerstyle* (`factoryPresets[2]`) alone. Rendered as it loads at 48 kHz in 256-sample blocks, 10.0 s, 24-bit stereo with fixed deterministic RNG seeds (sustained open C4, 16 rapid E4 re-plucks under sustain, high-register A5–E6 fluorocarbon melody, and a rolled Cmaj7 chord), matched on whole-file RMS to B (`-25.7313 dBFS`):
+
+- **A**: `0799426` (pre-`ProtocodusDSP` baseline; raw RMS `-25.7314 dBFS`, trim `+0.000017 dB`, `A - B` null `-116.11 dBFS` RMS).
+- **B**: `3b1a29e` (`0.4.73`, `ProtocodusDSP v0.25.0`, hand/legato/chord fixes, AVX2/FMA3 `BodyBank::render`; raw RMS `-25.7313 dBFS`, trim `0.0000 dB`).
+- **C**: `3b1a29e` + `aculele-C.patch` (original four-change candidate; raw RMS `-25.5072 dBFS`, trim `-0.2242 dB`; `B - C` matched null `-30.60 dBFS` RMS / `-9.19 dBFS` peak: `-25.37 dBFS` RMS on rapid E4 re-plucks, `-59.37 dBFS` RMS on the high A5–E6 melody, `-63.93 dBFS` RMS on open C4 sustain, and `-56.40 dBFS` RMS on the rolled Cmaj7 chord).
+
+Kept outside the checkout with its `key.md`, not committed. The owner selected **C** on 2026-12-08, whose largest audible difference (`-25.37 dBFS` RMS on rapid re-plucks) came from the withheld `FingerContact` change.
+
+**Measured B-to-0.4.74 difference.** Across the seven factory preset demos rendered against `0.4.73` (`3b1a29e`, matched on whole-file RMS to `B`), the shipped two-change `0.4.74` engine nulls at:
+
+- `01-concert-strum.wav`: `-65.53 dBFS` RMS (`-42.91 dB` re `B`, peak `-45.12 dBFS`, trim `+0.0158 dB`)
+- `02-soprano-d-tuning.wav`: `-62.73 dBFS` RMS (`-41.75 dB` re `B`, peak `-41.86 dBFS`, trim `+0.0127 dB`)
+- `03-tenor-fluorocarbon-fingerstyle.wav`: `-79.23 dBFS` RMS (`-53.36 dB` re `B`, peak `-56.37 dBFS`, trim `+0.0068 dB`)
+- `04-low-g-tenor.wav`: `-68.53 dBFS` RMS (`-43.75 dB` re `B`, peak `-44.38 dBFS`, trim `+0.0218 dB`)
+- `05-soprano-thumb.wav` (pure pad downstrokes, no `PickBendingProfile`): `-123.95 dBFS` RMS (`-99.32 dB` re `B`, peak `-100.74 dBFS`, trim `0.0000 dB`)
+- `06-tenor-picked-melody.wav`: `-62.27 dBFS` RMS (`-37.71 dB` re `B`, peak `-37.26 dBFS`, trim `+0.0311 dB`)
+- `07-concert-piezo-stage.wav`: `-65.15 dBFS` RMS (`-42.38 dB` re `B`, peak `-40.00 dBFS`, trim `+0.0125 dB`)
+
+**Chosen.** Adopted under the owner's standing rule; **the shipped two-change `0.4.74` subset itself has not yet been heard separately by the owner** (an isolated A/B against `0.4.73` remains to be heard). `Aculele.Levels` and `Aculele.CpuBudget` pass without re-pinning `LevelMatchData.h` or any preset `Output` trim.
+
 ## 2026-12-07 — legato lines and overlapped chord changes stay in one hand, 0.4.72 (A/B set; adopted under the owner's standing rule, not yet heard)
 
 **What was decided.** Ported Acustra's three hand-preserving allocator updates

@@ -22,6 +22,12 @@ One demo per factory preset, all seven, each phrase written for what its preset 
 
 ## Version history
 
+### 0.4.76 — 2026-12-08 — ProtocodusDSP v0.26.0 helpers, BodyBank resting-tail stepping, and RoomAmbience parity
+
+- Adopted `ProtocodusDSP` v0.26.0 (`2fcb6b8`): `Thiran2<double>::ProcessTap` (`StringLoop::readDelay` and `switchLeadingDispersion`), `filters::ProcessPair` on `SecondOrderAllpass<double>` (`advancePair`), `filters::BiquadPair::Process` (`BodyBank::CaptureFilter::render`, keeping full-angle RBJ configuration, inter-stage float rounding, and `1e-30` flush), `filters::BilinearPoleRemap` (`OnePoleCoefficients::configureRate`), and `math::GivensQrSolver` (`designPiezoSaddle`, with 5-tap short-fit retry and passive delayed unity fallback if QR solving fails).
+- Synced `BodyBank` tail trimming (`soundingCount` / `tailKind`) and `RoomAmbience`'s high-rate (`> 64 kHz`) converter (mirrored `double` input/stereo rings, 4-way FIR sum, and `math::Double2` stereo reconstruction) with Acustra `1.9.77`, keeping `#pragma clang fp contract(off)` on `BodyBank` state updates and `64`-sample room converter delay.
+- All seven 48 kHz preset demos render bit-identical to `0.4.75` and `Aculele.Levels` passes unchanged without re-pinning `LevelMatchData.h`.
+
 ### 0.4.75 — 2026-12-08 — Re-pinned level calibration after pick bending compliance
 
 Re-pinned `LevelMatchData.h` (`AculeleLevels --write`) after `0.4.74`'s `PickBendingProfile` and double-precision waveguide filter changes, bringing the calibrated cells back to `-9.00` to `-9.11 VU` at `0 dB` Output. Across the seven factory presets, typical playing now reads `-9.00` to `-9.05 VU` on six presets and `-8.74 VU` on *Low G Tenor* (keeping its `-1.4 dB` Output trim so its piezo Capture remains at `-10.41 VU`, inside the `±1.5 dB` Capture bound), with `Aculele.Tuning` open strings within `1.8` cents (`±5` cents limit) and all unit, audio, and perf checks passing.

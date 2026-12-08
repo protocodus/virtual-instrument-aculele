@@ -35,10 +35,54 @@ struct AculeleEngineTestAccess
         bank.ordered = 68;
         bank.count = 75;
         bank.soundingCount = 75;
-        bank.real[2] = 0.5e-30f;
-        bank.imaginary[9] = -0.5e-30f;
-        bank.momentReal[60] = 1.0e-30f;
-        bank.momentImaginary[74] = 0.25e-30f;
+        return bank;
+    }
+
+    static BodyBank makeRestingTailBank(AculeleEngine& engine)
+    {
+        auto bank = engine.bodyBank_;
+        bank.reset();
+        // Exercise restingGroup partial tails in both passes (ordered tail at
+        // group 15: slot 60, and parallel tail at group 18: slots 72..74),
+        // with trailing modes past soundingCount (slots 75..79) unheard.
+        bank.soundingOrdered = 61;
+        bank.ordered = 68;
+        bank.soundingCount = 75;
+        bank.count = 80;
+        const auto makeResting = [&bank] (int group, int from, int to)
+        {
+            bank.groupKind[static_cast<std::size_t>(group)] = BodyBank::restingGroup;
+            for (int index = from; index < to; ++index)
+            {
+                const auto slot = static_cast<std::size_t>(index);
+                bank.poleReal[slot] = 0.94f;
+                bank.poleImaginary[slot] = 0.24f;
+                bank.leftReal[slot] = bank.leftImaginary[slot] = 0.0f;
+                bank.rightReal[slot] = bank.rightImaginary[slot] = 0.0f;
+                bank.leftMomentReal[slot] = bank.leftMomentImaginary[slot] = 0.0f;
+                bank.rightMomentReal[slot] = bank.rightMomentImaginary[slot] = 0.0f;
+            }
+        };
+        makeResting(15, 60, 64);
+        makeResting(18, 72, 76);
+        bank.groupKind[19] = BodyBank::unheardGroup;
+        for (int group = BodyBank::groups - 1; group >= 0; --group)
+        {
+            const auto slot = static_cast<std::size_t>(group);
+            bank.runEnd[slot] = static_cast<std::uint8_t>(group + 1 < BodyBank::groups
+                    && bank.groupKind[slot + 1] == bank.groupKind[slot]
+                ? bank.runEnd[slot + 1] : group + 1);
+        }
+        bank.real[60] = 0.5f;
+        bank.imaginary[60] = -0.25f;
+        bank.momentReal[60] = 0.3f;
+        bank.momentImaginary[60] = 0.1f;
+        bank.real[73] = 0.4f;
+        bank.imaginary[73] = 0.2f;
+        bank.real[74] = -0.6f;
+        bank.momentReal[74] = 0.35f;
+        bank.momentImaginary[74] = -0.15f;
+        bank.silent = false;
         return bank;
     }
 
@@ -65,7 +109,7 @@ struct AculeleEngineTestAccess
             bank.flushPhase = 0;
         float left = 0.0f;
         float right = 0.0f;
-        for (int index = 0; index < bank.count; ++index)
+        for (int index = 0; index < bank.soundingCount; ++index)
         {
             if (index >= bank.soundingOrdered && index < bank.ordered)
                 continue;
@@ -99,7 +143,7 @@ struct AculeleEngineTestAccess
             {
                 return std::abs(value) < 1.0e-30f ? 0.0f : value;
             };
-            for (int index = 0; index < bank.count; ++index)
+            for (int index = 0; index < bank.soundingCount; ++index)
             {
                 const auto slot = static_cast<std::size_t>(index);
                 bank.real[slot] = flush(bank.real[slot]);
@@ -112,6 +156,26 @@ struct AculeleEngineTestAccess
         bank.captureFilter.render(filtered);
         outLeft = filtered.left;
         outRight = filtered.right;
+    }
+
+    static void runBank(BodyBank bank, std::uint8_t tier, int samples,
+                        std::vector<float>& out, BodyBank& finalBank)
+    {
+        finalBank = bank;
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
+        finalBank.simdTier = tier;
+#else
+        (void)tier;
+#endif
+        out.resize(static_cast<std::size_t>(samples) * 2);
+        for (int n = 0; n < samples; ++n)
+        {
+            const float f = (n < 10) ? (n == 0 ? 1.0f : -0.3f / static_cast<float>(n)) : 0.0f;
+            const float m = (n < 10) ? (n == 1 ? 0.5f : 0.1f / static_cast<float>(n + 1)) : 0.0f;
+            const auto res = finalBank.render(f, m);
+            out[static_cast<std::size_t>(2 * n)] = res.left;
+            out[static_cast<std::size_t>(2 * n + 1)] = res.right;
+        }
     }
 
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
@@ -129,18 +193,7 @@ struct AculeleEngineTestAccess
     static void runTierBank(AculeleEngine& engine, std::uint8_t tier,
                             std::vector<float>& out, BodyBank& finalBank)
     {
-        finalBank = makeOddTailBank(engine);
-        finalBank.simdTier = tier;
-        constexpr int samples = 2000;
-        out.resize(samples * 2);
-        for (int n = 0; n < samples; ++n)
-        {
-            const float f = (n < 10) ? (n == 0 ? 1.0f : -0.3f / static_cast<float>(n)) : 0.0f;
-            const float m = (n < 10) ? (n == 1 ? 0.5f : 0.1f / static_cast<float>(n + 1)) : 0.0f;
-            const auto res = finalBank.render(f, m);
-            out[static_cast<std::size_t>(2 * n)] = res.left;
-            out[static_cast<std::size_t>(2 * n + 1)] = res.right;
-        }
+        runBank(makeOddTailBank(engine), tier, 2000, out, finalBank);
     }
 #endif
 };
@@ -252,6 +305,53 @@ int main()
         }
     }
 
+    // 2. Resting partial tails step and decay cleanly without freezing.
+    {
+        const auto initial = Access::makeRestingTailBank(*engine);
+        auto bank = initial;
+        auto scalar = initial;
+        constexpr int samples = 200;
+        std::vector<float> bankOut(samples * 2), scalarOut(samples * 2);
+        for (int n = 0; n < samples; ++n)
+        {
+            const auto out = bank.render(0.0f, 0.0f);
+            bankOut[static_cast<std::size_t>(2 * n)] = out.left;
+            bankOut[static_cast<std::size_t>(2 * n + 1)] = out.right;
+            Access::scalarRenderStep(scalar, 0.0f, 0.0f,
+                                     scalarOut[static_cast<std::size_t>(2 * n)],
+                                     scalarOut[static_cast<std::size_t>(2 * n + 1)]);
+        }
+        const auto energy = [] (const Access::BodyBank& b, std::size_t slot)
+        {
+            return static_cast<double>(b.real[slot]) * b.real[slot]
+                + static_cast<double>(b.imaginary[slot]) * b.imaginary[slot]
+                + static_cast<double>(b.momentReal[slot]) * b.momentReal[slot]
+                + static_cast<double>(b.momentImaginary[slot]) * b.momentImaginary[slot];
+        };
+        for (const std::size_t slot : { std::size_t { 60 }, std::size_t { 73 }, std::size_t { 74 } })
+        {
+            const double startE = energy(initial, slot);
+            const double endE = energy(bank, slot);
+            if (!(endE > 0.0 && endE < 0.05 * startE))
+            {
+                std::fprintf(stderr, "FAIL resting tail slot %zu did not step/decay cleanly (start=%g end=%g)\n",
+                             slot, startE, endE);
+                ++failures;
+            }
+        }
+        if (!Access::statesBitEqual(scalar, bank))
+        {
+            std::fprintf(stderr, "FAIL resting tail BodyBank states differ from scalar reference\n");
+            ++failures;
+        }
+        const double diffDb = rmsDifferenceDb(scalarOut, bankOut);
+        if (!(diffDb <= -130.0))
+        {
+            std::fprintf(stderr, "FAIL resting tail BodyBank vs scalar reference: %.2f dB\n", diffDb);
+            ++failures;
+        }
+    }
+
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
     const std::uint8_t probedTier = Access::simdTier(*engine);
     if (probedTier == 0)
@@ -287,6 +387,24 @@ int main()
             std::fprintf(stderr, "FAIL Direct BodyBank AVX2 parity: %.2f dB\n", db);
             ++failures;
         }
+        {
+            const auto resting = Access::makeRestingTailBank(*engine);
+            std::vector<float> rSse, rAvx;
+            Access::BodyBank rSseBank, rAvxBank;
+            Access::runBank(resting, 1, 200, rSse, rSseBank);
+            Access::runBank(resting, 2, 200, rAvx, rAvxBank);
+            if (!Access::statesBitEqual(rSseBank, rAvxBank))
+            {
+                std::fprintf(stderr, "FAIL Resting-tail BodyBank AVX2 mode states differ from SSE2\n");
+                ++failures;
+            }
+            const double rdb = rmsDifferenceDb(rSse, rAvx);
+            if (!(rdb <= -130.0))
+            {
+                std::fprintf(stderr, "FAIL Resting-tail BodyBank AVX2 parity: %.2f dB\n", rdb);
+                ++failures;
+            }
+        }
         for (int preset : { 0, 1, 2, 5 })
         {
             std::vector<float> pSse, pAvx;
@@ -319,6 +437,24 @@ int main()
         {
             std::fprintf(stderr, "FAIL Direct BodyBank AVX2+FMA3 parity: %.2f dB\n", db);
             ++failures;
+        }
+        {
+            const auto resting = Access::makeRestingTailBank(*engine);
+            std::vector<float> rSse, rFma;
+            Access::BodyBank rSseBank, rFmaBank;
+            Access::runBank(resting, 1, 200, rSse, rSseBank);
+            Access::runBank(resting, 3, 200, rFma, rFmaBank);
+            if (!Access::statesBitEqual(rSseBank, rFmaBank))
+            {
+                std::fprintf(stderr, "FAIL Resting-tail BodyBank AVX2+FMA3 mode states differ from SSE2\n");
+                ++failures;
+            }
+            const double rdb = rmsDifferenceDb(rSse, rFma);
+            if (!(rdb <= -130.0))
+            {
+                std::fprintf(stderr, "FAIL Resting-tail BodyBank AVX2+FMA3 parity: %.2f dB\n", rdb);
+                ++failures;
+            }
         }
         for (int preset : { 0, 1, 2, 5 })
         {

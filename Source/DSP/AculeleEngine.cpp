@@ -15491,71 +15491,89 @@ AculeleEngine::designPiezoSaddle(double sampleRate, double impedance) noexcept
     const int taps = shortFit ? (sampleRate < 16000.0 ? 4 : 5) : piezoSaddleTaps;
     const int targetDelay = shortFit ? 0 : piezoSaddleLatency;
     const int offset = shortFit ? piezoSaddleLatency : 0;
-    const int freeTaps = taps - 1;
-    constexpr int maximumFree = piezoSaddleTaps - 1;
     const double dc = 1.0 + a1 + a2;
     const double bottom = 20.0;
     const double top = std::min(20000.0, 0.45 * sampleRate);
     const double logSpan = math::Log(top / bottom);
-    math::GivensQrSolver<maximumFree> solver;
-    solver.Reset(static_cast<std::size_t>(freeTaps));
-    constexpr int points = 256;
-    for (int point = 0; point < points; ++point)
+    const auto tryFit = [&] (int fitTaps, int fitTargetDelay, int fitOffset,
+                             PiezoSaddleFilter& out) -> bool
     {
-        const double frequency = bottom * math::Exp(logSpan * point / (points - 1));
-        const double omega = 2.0 * piDouble * frequency;
-        const double numRe = n0 - n2 * omega * omega, numIm = n1 * omega;
-        const double denRe = d0 - d2 * omega * omega, denIm = d1 * omega;
-        const double denNorm = denRe * denRe + denIm * denIm;
-        const double hRe = (numRe * denRe + numIm * denIm) / denNorm;
-        const double hIm = (numIm * denRe - numRe * denIm) / denNorm;
-        std::array<double, piezoSaddleTaps> zRe {}, zIm {};
-        for (int k = 0; k < taps; ++k)
+        const int freeTaps = fitTaps - 1;
+        constexpr int maximumFree = piezoSaddleTaps - 1;
+        math::GivensQrSolver<maximumFree> solver;
+        if (!solver.Reset(static_cast<std::size_t>(freeTaps)))
+            return false;
+        constexpr int points = 256;
+        for (int point = 0; point < points; ++point)
         {
-            double s = 0.0;
-            double c = 1.0;
-            math::SinCos(k * omega * period, s, c);
-            zRe[static_cast<std::size_t>(k)] = c;
-            zIm[static_cast<std::size_t>(k)] = -s;
+            const double frequency = bottom * math::Exp(logSpan * point / (points - 1));
+            const double omega = 2.0 * piDouble * frequency;
+            const double numRe = n0 - n2 * omega * omega, numIm = n1 * omega;
+            const double denRe = d0 - d2 * omega * omega, denIm = d1 * omega;
+            const double denNorm = denRe * denRe + denIm * denIm;
+            const double hRe = (numRe * denRe + numIm * denIm) / denNorm;
+            const double hIm = (numIm * denRe - numRe * denIm) / denNorm;
+            std::array<double, piezoSaddleTaps> zRe {}, zIm {};
+            for (int k = 0; k < fitTaps; ++k)
+            {
+                double s = 0.0;
+                double c = 1.0;
+                math::SinCos(k * omega * period, s, c);
+                zRe[static_cast<std::size_t>(k)] = c;
+                zIm[static_cast<std::size_t>(k)] = -s;
+            }
+            const double aRe = 1.0 + a1 * zRe[1] + a2 * zRe[2];
+            const double aIm = a1 * zIm[1] + a2 * zIm[2];
+            const double haRe = hRe * aRe - hIm * aIm;
+            const double haIm = hRe * aIm + hIm * aRe;
+            double delaySin = 0.0;
+            double delayRe = 1.0;
+            math::SinCos(fitTargetDelay * omega * period, delaySin, delayRe);
+            const double delayIm = -delaySin;
+            const double targetRe0 = haRe * delayRe - haIm * delayIm;
+            const double targetIm0 = haRe * delayIm + haIm * delayRe;
+            const double hMagnitude = math::Sqrt(hRe * hRe + hIm * hIm);
+            const double weight = 1.0 / math::Sqrt(hMagnitude * (aRe * aRe + aIm * aIm));
+            const auto last = static_cast<std::size_t>(freeTaps);
+            // b_last = dc - sum(b_0..b_previous) makes DC transmission exactly
+            // one before float storage, including the explicit delay.
+            const double targetRe = targetRe0 - dc * zRe[last];
+            const double targetIm = targetIm0 - dc * zIm[last];
+            std::array<double, maximumFree> realRow {}, imaginaryRow {};
+            for (int j = 0; j < freeTaps; ++j)
+            {
+                const auto uj = static_cast<std::size_t>(j);
+                realRow[uj] = weight * (zRe[uj] - zRe[last]);
+                imaginaryRow[uj] = weight * (zIm[uj] - zIm[last]);
+            }
+            if (!solver.AddRow(realRow.data(), weight * targetRe)
+                || !solver.AddRow(imaginaryRow.data(), weight * targetIm))
+                return false;
         }
-        const double aRe = 1.0 + a1 * zRe[1] + a2 * zRe[2];
-        const double aIm = a1 * zIm[1] + a2 * zIm[2];
-        const double haRe = hRe * aRe - hIm * aIm;
-        const double haIm = hRe * aIm + hIm * aRe;
-        double delaySin = 0.0;
-        double delayRe = 1.0;
-        math::SinCos(targetDelay * omega * period, delaySin, delayRe);
-        const double delayIm = -delaySin;
-        const double targetRe0 = haRe * delayRe - haIm * delayIm;
-        const double targetIm0 = haRe * delayIm + haIm * delayRe;
-        const double hMagnitude = math::Sqrt(hRe * hRe + hIm * hIm);
-        const double weight = 1.0 / math::Sqrt(hMagnitude * (aRe * aRe + aIm * aIm));
-        const auto last = static_cast<std::size_t>(freeTaps);
-        // b_last = dc - sum(b_0..b_previous) makes DC transmission exactly
-        // one before float storage, including the explicit delay.
-        const double targetRe = targetRe0 - dc * zRe[last];
-        const double targetIm = targetIm0 - dc * zIm[last];
-        std::array<double, maximumFree> realRow {}, imaginaryRow {};
-        for (int j = 0; j < freeTaps; ++j)
+        std::array<double, maximumFree> solution {};
+        if (!solver.Solve(solution.data()))
+            return false;
+        out = {};
+        double sum = 0.0;
+        for (int k = 0; k < freeTaps; ++k)
         {
-            const auto uj = static_cast<std::size_t>(j);
-            realRow[uj] = weight * (zRe[uj] - zRe[last]);
-            imaginaryRow[uj] = weight * (zIm[uj] - zIm[last]);
+            out.b[static_cast<std::size_t>(fitOffset + k)]
+                = static_cast<float>(solution[static_cast<std::size_t>(k)]);
+            sum += solution[static_cast<std::size_t>(k)];
         }
-        solver.AddRow(realRow.data(), weight * targetRe);
-        solver.AddRow(imaginaryRow.data(), weight * targetIm);
-    }
-    std::array<double, maximumFree> solution {};
-    solver.Solve(solution.data());
+        out.b[static_cast<std::size_t>(fitOffset + freeTaps)] = static_cast<float>(dc - sum);
+        out.a1 = static_cast<float>(a1);
+        out.a2 = static_cast<float>(a2);
+        return true;
+    };
+
     PiezoSaddleFilter filter;
-    double sum = 0.0;
-    for (int k = 0; k < freeTaps; ++k)
-    {
-        filter.b[static_cast<std::size_t>(offset + k)]
-            = static_cast<float>(solution[static_cast<std::size_t>(k)]);
-        sum += solution[static_cast<std::size_t>(k)];
-    }
-    filter.b[static_cast<std::size_t>(offset + freeTaps)] = static_cast<float>(dc - sum);
+    if (tryFit(taps, targetDelay, offset, filter))
+        return filter;
+    if (!shortFit && tryFit(5, 0, piezoSaddleLatency, filter))
+        return filter;
+    filter = {};
+    filter.b[static_cast<std::size_t>(piezoSaddleLatency)] = static_cast<float>(dc);
     filter.a1 = static_cast<float>(a1);
     filter.a2 = static_cast<float>(a2);
     return filter;

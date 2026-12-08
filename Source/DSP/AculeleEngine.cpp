@@ -15572,6 +15572,7 @@ AculeleEngine::designPiezoSaddle(double sampleRate, double impedance) noexcept
         return filter;
     if (!shortFit && tryFit(5, 0, piezoSaddleLatency, filter))
         return filter;
+    // Fallback: delayed unity-DC filter (1 + a1 z^-1 + a2 z^-2 poles preserved).
     filter = {};
     filter.b[static_cast<std::size_t>(piezoSaddleLatency)] = static_cast<float>(dc);
     filter.a1 = static_cast<float>(a1);

@@ -43,8 +43,9 @@ struct AculeleEngineTestAccess
         auto bank = engine.bodyBank_;
         bank.reset();
         // Exercise restingGroup partial tails in both passes (ordered tail at
-        // group 15: slot 60, and parallel tail at group 18: slots 72..74),
-        // with trailing modes past soundingCount (slots 75..79) unheard.
+        // group 15: slot 60, and parallel tail at group 18: slots 72..74, with
+        // slot 75 resting padding), while group 19 (slots 76..79) past
+        // soundingCount is unheard.
         bank.soundingOrdered = 61;
         bank.ordered = 68;
         bank.soundingCount = 75;

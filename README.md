@@ -22,6 +22,10 @@ One demo per factory preset, all seven, each phrase written for what its preset 
 
 ## Version history
 
+### 0.4.75 — 2026-12-08 — Re-pinned level calibration after pick bending compliance
+
+Re-pinned `LevelMatchData.h` (`AculeleLevels --write`) after `0.4.74`'s `PickBendingProfile` and double-precision waveguide filter changes, bringing the calibrated cells back to `-9.00` to `-9.11 VU` at `0 dB` Output. Across the seven factory presets, typical playing now reads `-9.00` to `-9.05 VU` on six presets and `-8.74 VU` on *Low G Tenor* (keeping its `-1.4 dB` Output trim so its piezo Capture remains at `-10.41 VU`, inside the `±1.5 dB` Capture bound), with `Aculele.Tuning` open strings within `1.8` cents (`±5` cents limit) and all unit, audio, and perf checks passing.
+
 ### 0.4.74 — 2026-12-08 — Stiff-string pick bending compliance and double-precision waveguide filters
 
 `PickBendingProfile` adds a screened Green bending compliance correction (`writePickRelease` / `applyPickBendingCompliance` for `pick && modes == 1`) that rounds pick and fingernail release kinks according to each string's bending stiffness without altering release velocity or static saddle reaction, and `StringLoop`'s fractional-delay Thiran filter, dispersion allpasses, loss shelves, and bending/constant-loss biquads run in double precision (with `Double2` SIMD in `advancePair` and double-precision Thiran warming in `releaseOverPeriod`). Adopted under the owner's standing rule after withholding the unmeasured saddle-rotation and re-pluck-damping parts of the earlier A/B/C candidate; the shipped two-change subset itself has not yet been heard separately ([decision](Docs/decisions.md)). Against `0.4.73`, RMS-matched null residuals across the seven factory demos lie at `-62.27` to `-79.23 dBFS` (`-37.71` to `-53.36 dB` relative) on pick and nail presets and `-123.95 dBFS` (`-99.32 dB` relative) on *Soprano Thumb*. Preset levels pass without re-pinning `LevelMatchData.h` or preset trims.

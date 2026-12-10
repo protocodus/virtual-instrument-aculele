@@ -14728,6 +14728,18 @@ void AculeleEngine::BodyBank::CaptureFilter::render(BodyOutput& output) noexcept
 }
 
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
+// AVX2 that does not fuse a multiply and an add. When the whole file is
+// built with FMA (GCC, -march=x86-64-v3), GCC refuses to force a function
+// that has the file's target, renderImpl or std::array's accessors, inline
+// into one that turns FMA off; there the target keeps the file's FMA and
+// contraction is turned off for the function instead, which gives the same
+// unfused arithmetic.
+#if defined(__GNUC__) && !defined(__clang__) && defined(__FMA__)
+#define ACULELE_TARGET_AVX2_NO_FMA __attribute__((target("avx2"), optimize("fp-contract=off")))
+#else
+#define ACULELE_TARGET_AVX2_NO_FMA __attribute__((target("avx2,no-fma")))
+#endif
+
 struct BodyBankAvx2
 {
     using BodyBank = AculeleEngine::BodyBank;
@@ -14954,7 +14966,7 @@ struct BodyBankAvx2
     static void flush(BodyBank& bank) noexcept;
 };
 
-ACULELE_NOINLINE __attribute__((target("avx2,no-fma")))
+ACULELE_NOINLINE ACULELE_TARGET_AVX2_NO_FMA
 void BodyBankAvx2::render(BodyBank& bank, float force, float moment, BodyOutput& output) noexcept
 {
     renderImpl(bank, force, moment, output);

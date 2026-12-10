@@ -261,7 +261,8 @@ void renderPresetWithTier(int presetIndex, std::uint8_t tier,
             engine->noteOn(69, 1.0f);
             engine->noteOn(72, 0.9f);
         }
-        engine->process(left.data() + offset, right.data() + offset, blockSize);
+        engine->process(left.data() + offset, right.data() + offset,
+                        std::min(blockSize, totalSamples - offset));
     }
     out.resize(totalSamples * 2);
     for (int i = 0; i < totalSamples; ++i)

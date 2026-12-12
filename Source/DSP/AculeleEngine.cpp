@@ -4251,7 +4251,7 @@ void AculeleEngine::prepare(double sampleRate, int)
                 &voice.legatoContactTravel, &voice.tailLegatoContactTravel })
             travel->history.prepareSize(active);
         for (auto* arrivals : { &voice.repluckArrivals, &voice.tailRepluckArrivals })
-            for (auto& plane : arrivals->wave) plane.prepareSize(2 * active);
+            arrivals->prepareSize(2 * active);
     }
 #endif
     ++voiceConfigurationGeneration_;
@@ -9139,72 +9139,6 @@ void AculeleEngine::mergeRepluckLoop(StringLoop& fresh, StringLoop& previous,
     fresh = previous;
 }
 
-void AculeleEngine::RepluckArrivals::clear() noexcept
-{
-    for (int index = 0; index < remaining; ++index)
-    {
-        const auto slot = static_cast<std::size_t>((readIndex + index) % capacity);
-        wave[0][slot] = wave[1][slot] = 0.0f;
-    }
-    readIndex = remaining = 0;
-    overflow = false;
-}
-
-AculeleEngine::RepluckArrivals& AculeleEngine::RepluckArrivals::operator=(
-    const RepluckArrivals& other) noexcept
-{
-    if (this == &other)
-        return *this;
-    if (wave[0].size() != other.wave[0].size())
-    {
-        // Rings of two sizes (a build with rate-sized rings, before
-        // prepare): the whole planes, which carry their size.
-        wave = other.wave;
-    }
-    else
-    {
-        clear();
-        for (int index = 0; index < other.remaining; ++index)
-        {
-            const auto slot = static_cast<std::size_t>(
-                (other.readIndex + index) % capacity);
-            wave[0][slot] = other.wave[0][slot];
-            wave[1][slot] = other.wave[1][slot];
-        }
-    }
-    readIndex = other.readIndex;
-    remaining = other.remaining;
-    overflow = other.overflow;
-    return *this;
-}
-
-void AculeleEngine::RepluckArrivals::add(int offset, float normal,
-                                       float parallel) noexcept
-{
-    if (offset >= static_cast<int>(wave[0].size()))
-    {
-        overflow = true;
-        return;
-    }
-    if (normal == 0.0f && parallel == 0.0f)
-        return;
-    const auto slot = static_cast<std::size_t>((readIndex + offset) % capacity);
-    wave[0][slot] += normal;
-    wave[1][slot] += parallel;
-    remaining = std::max(remaining, offset + 1);
-}
-
-std::array<float, 2> AculeleEngine::RepluckArrivals::process() noexcept
-{
-    if (remaining <= 0) return {};
-    const auto slot = static_cast<std::size_t>(readIndex);
-    const std::array<float, 2> result { wave[0][slot], wave[1][slot] };
-    wave[0][slot] = wave[1][slot] = 0.0f;
-    readIndex = (readIndex + 1) % capacity;
-    --remaining;
-    return result;
-}
-
 void AculeleEngine::retainRepluckArrivals(Voice& voice) noexcept
 {
     // Freeze each already emitted packet's own contact delays. They cannot
@@ -9304,8 +9238,7 @@ void AculeleEngine::captureTail(Voice& voice) noexcept
     voice.tailLoop.captureFrom(voice.loops[0], poisonUnreachedLines_);
     voice.tailParallelLoop.captureFrom(voice.loops[1], poisonUnreachedLines_);
     voice.tailExcitationParallelGain = voice.excitationParallelGain;
-    voice.tailRepluckArrivals = voice.repluckArrivals;
-    voice.repluckArrivals.clear();
+    voice.repluckArrivals.moveTo(voice.tailRepluckArrivals);
     if (voice.legatoContactTravel.active || voice.legatoContactSamples > 0)
     {
         voice.tailLegatoContactTravel = voice.legatoContactTravel;

@@ -13,6 +13,7 @@
 #include "OutputStage.h"
 #include "PerformanceRealism.h"
 #include "ProtocodusDSP/Circuits/PiezoPreamp.h"
+#include "ProtocodusDSP/Filters/AxialWave.h"
 #include "ProtocodusDSP/Filters/FixedDerivative.h"
 #include "ProtocodusDSP/Filters/SecondOrderAllpass.h"
 #include "ProtocodusDSP/Filters/Thiran.h"
@@ -1326,33 +1327,14 @@ private:
         // vibration adds, carried there by its longitudinal waves
         // (renderStringAxialForce). The ring holds the longitudinal round
         // trip, at most 386 samples (the open Low G at 768 kHz).
-        struct StringAxialForce
+        struct StringAxialForce : protocodus::dsp::filters::AxialWave
         {
-            static constexpr int ringSize = 1024;
-            int writeIndex { 0 };
             // The design, for the length, tension, excursion scale and loss
             // it was made at (the rate clears it).
             bool designed { false };
             std::uint32_t lengthBits { 0 }, tensionBits { 0 };
             std::uint32_t scaleBits { 0 }, lossBits { 0 };
-            // Spatial cell width only. The nonlinear stretch is evaluated
-            // at every host sample so its sum tones are not decimated.
-            int stride { 1 };
-            // The force's output band (designStringAxialForce): four lowpass
-            // sections, b0 b1 b2 a1 a2, in transposed direct form II.
-            bool banded { false };
-            std::array<std::array<float, 5>, 4> band {};
-            std::array<std::array<float, 2>, 4> bandState {};
-            float roundTrip { 1.0f };
-            float stretchScale { 0.0f };
             float forceScale { 0.0f };
-            int ringDelay { 1 };
-            float thiran { 0.0f };
-            float lossGain { 0.0f }, lossPole { 0.0f };
-            // The longitudinal ring's state and the force at the saddle, in
-            // newtons.
-            float thiranY1 { 0.0f }, lossY1 { 0.0f };
-            float force { 0.0f };
             bool ringing { false };
             int quietSamples { 0 };
             // The stretch last evaluated and its one-sample change. The
@@ -1387,7 +1369,6 @@ private:
                 int count { 1 };
             };
             std::array<Cells, 2> cells {};
-            std::array<float, ringSize> ring {};
             void lineRewritten() noexcept
             {
                 rereference = true;

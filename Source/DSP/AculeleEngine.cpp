@@ -13367,129 +13367,15 @@ ACULELE_NOINLINE void AculeleEngine::designStringAxialForce(Voice& voice, int st
         stringLinearMass(stringConstruction(parameters_, stringIndex)));
     const double rigidity = static_cast<double>(
         stringAxialRigidity(parameters_, stringIndex, voice.openMidi));
-    const double speed = math::Sqrt(rigidity / linearMass);
-    const double fundamental = speed / (2.0 * static_cast<double>(length));
-    const double beta = 0.5 * (rigidity - static_cast<double>(tension));
-    const double rate = sampleRate_;
-    const double cutoff = std::min(fundamental, 5000.0);
-    // Spatial Nyquist cell step for `cutoff` along the transverse delay line
-    // (Docs/decisions.md 2026-11-14); temporal evaluation stays at the full
-    // host rate so the quadratic source introduces no reduced-rate fold-back.
-    axial.stride = std::max(1, static_cast<int>(math::Floor(rate / (2.0 * cutoff))));
-    // Preserve the existing physical/numerical output bandwidth: twice the
-    // source's spatial cutoff accommodates its sum tones. The source and
-    // longitudinal ring now both run at the host rate; this filter is no
-    // longer being asked to remove aliases created by source decimation.
-    axial.banded = axial.stride > 1;
-    if (axial.banded)
+    if (!axial.Design(sampleRate_, { length, tension, linearMass, rigidity, excursion, loss },
+                      performanceRealism_.axialWaves, filters::AxialTuning::Iterative, 0.0))
     {
-        const double omega = 2.0 * piDouble * 2.0 * cutoff / rate;
-        double sine = 0.0;
-        double cosine = 1.0;
-        math::SinCos(omega, sine, cosine);
-        constexpr double quality[] { 0.50979557910415918, 0.60134488693504529,
-                                     0.89997622313641570, 2.5629154477415059 };
-        for (std::size_t section = 0; section < axial.band.size(); ++section)
-        {
-            const double alpha = sine / (2.0 * quality[section]);
-            const double norm = 1.0 / (1.0 + alpha);
-            const double edge = 0.5 * (1.0 - cosine) * norm;
-            axial.band[section] = { static_cast<float>(edge),
-                                    static_cast<float>(2.0 * edge),
-                                    static_cast<float>(edge),
-                                    static_cast<float>(-2.0 * cosine * norm),
-                                    static_cast<float>((1.0 - alpha) * norm) };
-        }
-    }
-    const double roundTrip = rate / fundamental;
-    axial.roundTrip = static_cast<float>(roundTrip);
-    const double displacement = static_cast<double>(excursion);
-    // Convert newtons with the same guarded common force unit the pickup
-    // converts back to newtons. Separate displacement floors disagreed
-    // below 0.1 mm in the setup-only calibration range (up to 100x).
-    // The actual physical stretch below still uses d^2, including d=0.
-    axial.forceScale = static_cast<float>(-static_cast<double>(breakAngleProjection)
-        / piezoNewtonsPerUnit_);
-    // The source per unit of D times the line's sum of squared cell slopes:
-    // F in square metres per metre is d^2 (D / 2L) times that sum.
-    const double perStretch = displacement * displacement
-        / (2.0 * static_cast<double>(length));
-    // Mode m loses pi m eta per round trip, a constant loss angle.
-    const double eta = std::max(static_cast<double>(loss), 0.0);
-    if (!performanceRealism_.axialWaves)
-    {
-        // The whole string at once: tau = beta F / 2L, F twice Q, with its
-        // slow drift taken out at the first mode's decay rate.
-        axial.stretchScale = static_cast<float>(beta / (2.0 * static_cast<double>(length))
-            * perStretch);
-        axial.lossPole = static_cast<float>(math::Exp(-piDouble * eta * fundamental / rate));
-        axial.lossGain = 0.0f;
+        axial.clear();
         return;
     }
-    axial.stretchScale = static_cast<float>(beta * rate / speed * perStretch);
-    // The loss as one pole b / (1 - a z^-1) meeting the first two modes'
-    // loss exactly: (r1 - r2) a^2 - 2 (r1 c1 - r2 c2) a + (r1 - r2) = 0 for
-    // |H|^2 = r_m at omega_m = 2 pi m f1 / fs. Its roots are reciprocal, so
-    // the smaller is inside the unit circle.
-    const double omega = 2.0 * piDouble * fundamental / rate;
-    const double r1 = math::Exp(-2.0 * piDouble * eta);
-    const double r2 = math::Exp(-4.0 * piDouble * eta);
-    const double c1 = math::Cos(omega);
-    double pole = 0.0;
-    if (2.0 * omega < piDouble && r1 > r2)
-    {
-        const double c2 = math::Cos(2.0 * omega);
-        const double p = r1 * c1 - r2 * c2;
-        const double q = r1 - r2;
-        const double discriminant = p * p - q * q;
-        if (discriminant > 0.0)
-            pole = (p - math::Sqrt(discriminant)) / q;
-        if (!(math::Abs(pole) < 1.0))
-            pole = 0.0;
-    }
-    double gain = math::Sqrt(r1 * (1.0 - 2.0 * pole * c1 + pole * pole));
-    // Its peak, b / (1 - |a|), must stay under one, or the ring gains on
-    // every round trip. With the polymers' loss angle (eta about 0.04) the
-    // two-mode fit passes one once the first mode is over about 10.9 kHz: a
-    // soprano's nylon from its 17th fret, which burst to full scale and
-    // silenced the voice. Such a fit takes the pole-free loss a second mode
-    // past Nyquist gets: the first mode's exactly, flat above it.
-    if (!(gain < 1.0 - math::Abs(pole)))
-    {
-        pole = 0.0;
-        gain = math::Sqrt(r1);
-    }
-    axial.lossPole = static_cast<float>(pole);
-    axial.lossGain = static_cast<float>(gain);
-    // The ring's whole delay, the Thiran allpass and the loss together give
-    // the round trip at the first mode. Thiran's phase delay drifts from its
-    // design value as the mode nears Nyquist, so the fraction is refined on
-    // the exact phase there.
-    const auto phaseDelay = [omega] (double real, double imaginary)
-    {
-        return -math::Atan2(imaginary, real) / omega;
-    };
-    const double lossDelay = -phaseDelay(1.0 - pole * math::Cos(omega),
-                                         pole * math::Sin(omega));
-    const double target = std::clamp(roundTrip - lossDelay, 1.5,
-        static_cast<double>(Voice::StringAxialForce::ringSize - 3));
-    const int whole = std::max(1, static_cast<int>(math::Floor(target - 0.5)));
-    double fraction = target - static_cast<double>(whole);
-    double sinOmega = 0.0, cosOmega = 1.0;
-    math::SinCos(omega, sinOmega, cosOmega);
-    for (int iteration = 0; iteration < 4; ++iteration)
-    {
-        const double a = filters::Thiran1Coefficient(fraction);
-        // A(e^jw) = (a + e^-jw) / (1 + a e^-jw).
-        const double numeratorPhase = math::Atan2(-sinOmega, a + cosOmega);
-        const double denominatorPhase = math::Atan2(-a * sinOmega,
-                                                    1.0 + a * cosOmega);
-        const double allpassDelay = -(numeratorPhase - denominatorPhase) / omega;
-        fraction = std::clamp(fraction + (target - static_cast<double>(whole)
-                                          - allpassDelay), 0.25, 1.75);
-    }
-    axial.ringDelay = whole;
-    axial.thiran = static_cast<float>(filters::Thiran1Coefficient(fraction));
+    // Use the pickup's guarded force unit even below 0.1 mm excursion.
+    axial.forceScale = static_cast<float>(-static_cast<double>(breakAngleProjection)
+        / piezoNewtonsPerUnit_);
 }
 
 float AculeleEngine::renderStringAxialForce(Voice& voice, int stringIndex) noexcept
@@ -13663,50 +13549,7 @@ float AculeleEngine::renderStringAxialForce(Voice& voice, int stringIndex) noexc
         input = axial.increment;
         --axial.countdown;
     }
-    // A gated or held string's ring decays for as long as its voice is
-    // played, so without a floor its states sink into subnormal floats, on
-    // which each operation costs tens of cycles on x86: about 40% of a held
-    // chord's CPU. They stop at the waveguide's 1e-30 floor, 600 dB under a
-    // newton; the demos render bit for bit as before
-    // (Docs/benchmarks/cpu-2026-11-09.md).
-    const auto floored = [] (float value)
-    {
-        return (math::BitsOf(value) & 0x7fffffffu) < 0x0da24260u ? 0.0f : value;
-    };
-    if (performanceRealism_.axialWaves)
-    {
-        constexpr int mask = Voice::StringAxialForce::ringSize - 1;
-        const float delayed = axial.ring[static_cast<std::size_t>(
-            (axial.writeIndex - axial.ringDelay) & mask)];
-        const float earlier = axial.ring[static_cast<std::size_t>(
-            (axial.writeIndex - axial.ringDelay - 1) & mask)];
-        const float allpass = axial.thiran * (delayed - axial.thiranY1) + earlier;
-        axial.thiranY1 = floored(allpass);
-        axial.lossY1 = floored(axial.lossGain * allpass + axial.lossPole * axial.lossY1);
-        axial.force = input + axial.lossY1;
-        axial.ring[static_cast<std::size_t>(axial.writeIndex)] = axial.force;
-        axial.writeIndex = (axial.writeIndex + 1) & mask;
-    }
-    else
-        axial.force = floored(input + axial.lossPole * axial.force);
-    // The band on the way out, so that a redesign's step in the ring's
-    // delay is held to it as well.
-    float output = axial.force;
-    if (axial.banded)
-    {
-#if defined(__clang__)
-#pragma unroll
-#endif
-        for (std::size_t section = 0; section < axial.band.size(); ++section)
-        {
-            const auto& c = axial.band[section];
-            auto& z = axial.bandState[section];
-            const float filtered = c[0] * output + z[0];
-            z[0] = floored(c[1] * output - c[3] * filtered + z[1]);
-            z[1] = floored(c[2] * output - c[4] * filtered);
-            output = filtered;
-        }
-    }
+    const float output = axial.Process(input, performanceRealism_.axialWaves);
     axial.ringing = true;
     if (!driven)
     {

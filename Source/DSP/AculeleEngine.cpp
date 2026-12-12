@@ -27,6 +27,7 @@
 #include "ProtocodusDSP/Filters/Repluck.h"
 #include "ProtocodusDSP/Filters/SecondOrderAllpass.h"
 #include "ProtocodusDSP/Filters/StringDispersion.h"
+#include "ProtocodusDSP/Filters/StringLoopTuning.h"
 #include "ProtocodusDSP/Filters/StringLoss.h"
 #include "ProtocodusDSP/Filters/Thiran.h"
 #include "ProtocodusDSP/Math/Builtins.h"
@@ -1762,31 +1763,7 @@ struct DispersionCalibration
     double worst { 0.0 };
 };
 
-// Reference-rate bilinear remap for one-pole shelves.
-double referenceLossOmega(double omega, double sampleRate) noexcept
-{
-    if (sampleRate == 48000.0)
-        return omega;
-    return 2.0 * math::Atan((sampleRate / 48000.0) * math::Tan(0.5 * omega));
-}
-
-double mixedOnePolePhase(double coefficient, double mix,
-                         double omega) noexcept
-{
-    double sine = 0.0;
-    double cosine = 1.0;
-    math::SinCos(omega, sine, cosine);
-    const double denominatorReal = 1.0 - coefficient * cosine;
-    const double denominatorImaginary = coefficient * sine;
-    const double denominatorNorm = denominatorReal * denominatorReal
-                                 + denominatorImaginary * denominatorImaginary;
-    const double lowReal = (1.0 - coefficient) * denominatorReal
-                         / denominatorNorm;
-    const double lowImaginary = -(1.0 - coefficient) * denominatorImaginary
-                              / denominatorNorm;
-    return -math::Atan2(mix * lowImaginary,
-                        (1.0 - mix) + mix * lowReal);
-}
+using LoopLoss = filters::StringLoopLoss;
 
 // A string's own bending loss (filters::DesignBendingLoss). Only the bending
 // part of a string's restoring force is elastic in a lossy way worth
@@ -1824,27 +1801,7 @@ double mixedOnePolePhase(double coefficient, double mix,
 //
 // Phase lag of the bending-loss section: arg A(e^{j omega}). Both poles lie
 // inside the circle, so the lag stays within (-pi, pi) and needs no unwrap.
-double bendingLossLag(double a1, double a2, double omega) noexcept
-{
-    double s1 = 0.0, c1 = 1.0;
-    double s2 = 0.0, c2 = 1.0;
-    math::SinCos(omega, s1, c1);
-    math::SinCos(2.0 * omega, s2, c2);
-    return math::Atan2(-a1 * s1 - a2 * s2,
-                       1.0 + a1 * c1 + a2 * c2);
-}
-
-double bendingLossMagnitude(double gain, double a1, double a2,
-                            double omega) noexcept
-{
-    double s1 = 0.0, c1 = 1.0;
-    double s2 = 0.0, c2 = 1.0;
-    math::SinCos(omega, s1, c1);
-    math::SinCos(2.0 * omega, s2, c2);
-    const double real = 1.0 + a1 * c1 + a2 * c2;
-    const double imaginary = a1 * s1 + a2 * s2;
-    return gain / math::Abs(math::Complex(real, imaginary));
-}
+// LoopLoss evaluates this lag and the gain used in the decay calibration.
 
 // The monofilament's air-loss rise, represented by the shipped linear-
 // frequency approximation delta=0.284*eta_air(f0) (ukuleleStringLoss) and
@@ -1874,35 +1831,7 @@ double bendingLossMagnitude(double gain, double a1, double a2,
 // preserves unit gain at DC in any precision without relying on float
 // cancellation of nearly equal direct-form taps.
 // evaluated at z = e^{j omega} from the float coefficients the loop holds.
-math::Complex constantLossResponse(double gain, double a1, double a2,
-                                   double n2, double omega) noexcept
-{
-    const math::Complex z1 = math::Polar(1.0, -omega);
-    const math::Complex denominator = 1.0 + a1 * z1 + a2 * z1 * z1;
-    const double g0 = static_cast<double>(1.0f - static_cast<float>(gain));
-    const double g1 = static_cast<double>(static_cast<float>(n2)
-                                          - static_cast<float>(a2));
-    return 1.0 - (1.0 - z1) * (g0 + g1 * z1) / denominator;
-}
-
-// Phase lag of the constant-loss section, -arg H, from its poles and
-// numerator taps; its gain is whatever makes the gain at DC one. Its poles
-// and zeros lie inside the circle, so the lag stays within (-pi, pi). An
-// absent section (all four zero) lags nothing.
-double constantLossLag(double a1, double a2, double n1, double n2,
-                       double omega) noexcept
-{
-    if (a1 == 0.0 && a2 == 0.0 && n1 == 0.0 && n2 == 0.0)
-        return 0.0;
-    return -math::Arg(constantLossResponse(1.0 + a1 + a2 - n1 - n2, a1, a2, n2,
-                                           omega));
-}
-
-double constantLossMagnitude(double gain, double a1, double a2, double n2,
-                             double omega) noexcept
-{
-    return math::Abs(constantLossResponse(gain, a1, a2, n2, omega));
-}
+// LoopLoss::ConstantResponse preserves this rounding in the tuning solve.
 
 // Up to three passive second-order allpass sections; see calibrateDispersion.
 // A section's pole pair is stored relative to the loop's fundamental, so a
@@ -1913,26 +1842,7 @@ double constantLossMagnitude(double gain, double a1, double a2, double n2,
 // every phase sum below leaves out (DispersionSections::used).
 constexpr int dispersionSectionCount = 3;
 
-struct DispersionSections
-{
-    std::array<double, dispersionSectionCount> a1 {};
-    std::array<double, dispersionSectionCount> a2 {};
-    std::array<bool, dispersionSectionCount> used { true, false };
-};
-
-// Each stable section's lag rises from 0 to 2 pi across the band, so the
-// per-section [0, 2 pi) values add without an unwrap. An unused section is
-// bypassed and adds none.
-double dispersionPhase(const DispersionSections& sections,
-                       double omega) noexcept
-{
-    double lag = 0.0;
-    for (std::size_t section = 0; section < dispersionSectionCount; ++section)
-        if (sections.used[section])
-            lag += filters::SecondOrderAllpassPhase(sections.a1[section],
-                                                    sections.a2[section], omega);
-    return lag;
-}
+using DispersionSections = filters::StringAllpasses<dispersionSectionCount>;
 
 // The loop's fractional delay (filters::Thiran2DelayAnchor / Thiran2Coefficients)
 // is a second-order Thiran allpass read from the line at an integer tap: an
@@ -1955,16 +1865,6 @@ double dispersionPhase(const DispersionSections& sections,
 // makes its residual smooth in the delay and lets the delay travel as far as
 // the pole pair moves it, and then re-derives the tap from its own answer and
 // solves again at that tap.
-double thiranDelayPhase(double samples, int anchor, double omega,
-                         const filters::SecondOrderAllpassBasis& basis) noexcept
-{
-    double a1 = 0.0;
-    double a2 = 0.0;
-    filters::Thiran2Coefficients(samples - static_cast<double>(anchor), a1, a2);
-    return static_cast<double>(anchor) * omega
-         + basis.Phase(a1, a2);
-}
-
 double tunedLoopDelay(double fundamental, double sampleRate,
                       double broadCoefficient, double broadMix,
                       double highCoefficient, double highMix,
@@ -1973,46 +1873,11 @@ double tunedLoopDelay(double fundamental, double sampleRate,
                       double constantA1 = 0.0, double constantA2 = 0.0,
                       double constantN1 = 0.0, double constantN2 = 0.0) noexcept
 {
-    constexpr double twoPiDouble = 2.0 * 3.14159265358979323846;
-    const double omega = twoPiDouble * fundamental / sampleRate;
-    const double lossOmega = referenceLossOmega(omega, sampleRate);
-    // The bending-loss section is designed at the host rate, so its lag is
-    // read at the host frequency rather than the 48 kHz reference one.
-    const double fixedPhase = mixedOnePolePhase(
-        broadCoefficient, broadMix, lossOmega)
-        + mixedOnePolePhase(highCoefficient, highMix, lossOmega)
-        + bendingLossLag(bendingA1, bendingA2, omega)
-        + constantLossLag(constantA1, constantA2, constantN1,
-                          constantN2, omega)
-        + dispersionPhase(dispersion, omega);
-    double delay = std::clamp(sampleRate / fundamental - fixedPhase / omega,
-                              3.0,
-                              static_cast<double>(delayCapacityForRate(sampleRate) - 3));
-    // Every read below is at this one frequency: its trig once.
-    const filters::SecondOrderAllpassBasis basis(omega);
-    for (int round = 0; round < 3; ++round)
-    {
-        const int anchor = filters::Thiran2DelayAnchor(delay);
-        for (int iteration = 0; iteration < 6; ++iteration)
-        {
-            const double residual = thiranDelayPhase(delay, anchor, omega, basis)
-                                  + fixedPhase - twoPiDouble;
-            if (math::Abs(residual) < 1.0e-11)
-                break;
-            constexpr double step = 0.01;
-            const double slope
-                = (thiranDelayPhase(delay + step, anchor, omega, basis)
-                 - thiranDelayPhase(delay - step, anchor, omega, basis))
-                / (2.0 * step);
-            if (math::Abs(slope) < 1.0e-12)
-                break;
-            delay = std::clamp(delay - residual / slope, 3.0,
-                static_cast<double>(delayCapacityForRate(sampleRate) - 3));
-        }
-        if (filters::Thiran2DelayAnchor(delay) == anchor)
-            break;
-    }
-    return delay;
+    const LoopLoss loss { broadCoefficient, broadMix, highCoefficient, highMix,
+                          bendingA1, bendingA2, constantA1, constantA2, constantN1, constantN2 };
+    const filters::StringLoopTuning tuning(
+        fundamental, sampleRate, delayCapacityForRate(sampleRate) - 3, loss);
+    return tuning.Delay(dispersion);
 }
 
 // The single-section design: one section by three-point collocation, the
@@ -2028,100 +1893,17 @@ DispersionCalibration collocateDispersion(
     double constantA1 = 0.0, double constantA2 = 0.0,
     double constantN1 = 0.0, double constantN2 = 0.0) noexcept
 {
-    constexpr double twoPiDouble = 2.0 * piDouble;
-    const double omega0 = twoPiDouble * fundamental / sampleRate;
+    const LoopLoss loss { broadCoefficient, broadMix, highCoefficient, highMix,
+                          bendingA1, bendingA2, constantA1, constantA2, constantN1, constantN2 };
+    const filters::StringLoopTuning tuning(
+        fundamental, sampleRate, delayCapacityForRate(sampleRate) - 3, loss);
+    const auto fit = tuning.Collocate(inharmonicity, initialDecayRatio, initialPoleRatio);
     DispersionCalibration calibration;
-    const double startDecayRatio = std::clamp(initialDecayRatio, 0.1, 30.0);
-    const double startPoleRatio = std::clamp(initialPoleRatio, 0.05, 15.0);
-    // The second section is unused here.
-    const auto sections = [] (double a1, double a2)
-    {
-        DispersionSections result;
-        result.a1[0] = a1;
-        result.a2[0] = a2;
-        return result;
-    };
-
-    const auto stretchedOmega = [=] (double partial)
-    {
-        return omega0 * partial * math::Sqrt(
-            (1.0 + inharmonicity * partial * partial)
-            / (1.0 + inharmonicity));
-    };
-    int highest = 12;
-    while (highest > 3 && stretchedOmega(highest) > 0.84 * piDouble)
-        --highest;
-    // Three loop-phase collocation points determine delay plus the stable
-    // complex pole pair. They are H1/H7/H11.5 throughout the normal 44.1
-    // kHz-and-up guitar range; placing the upper point half a partial inward
-    // distributes the approximation error over the integer partials instead
-    // of spending exactness at H12. The upper two move down with Nyquist.
-    const double anchors[] {
-        1.0, static_cast<double>(1 + highest / 2),
-        static_cast<double>(highest) - 0.5
-    };
-
-    // Each restart uses the same three frequencies and fixed loop losses.
-    std::array<double, 3> anchorOmega {}, anchorLag {};
-    for (int index = 0; index < 3; ++index)
-    {
-        const double omega = stretchedOmega(anchors[index]);
-        const double lossOmega = referenceLossOmega(omega, sampleRate);
-        anchorOmega[index] = omega;
-        anchorLag[index] = mixedOnePolePhase(broadCoefficient, broadMix,
-                                             lossOmega)
-            + mixedOnePolePhase(highCoefficient, highMix, lossOmega)
-            + bendingLossLag(bendingA1, bendingA2, omega)
-            + constantLossLag(constantA1, constantA2, constantN1,
-                              constantN2, omega)
-            - twoPiDouble * anchors[index];
-    }
-    const filters::StringDispersionCollocation solve(
-        omega0, delayCapacityForRate(sampleRate) - 3, anchorOmega, anchorLag);
-    const auto seed = [&] (double decay, double pole)
-    {
-        double a1 = 0.0, a2 = 0.0;
-        filters::SecondOrderAllpassCoefficients(omega0, decay, pole, a1, a2);
-        const double delay = tunedLoopDelay(
-            fundamental, sampleRate, broadCoefficient, broadMix,
-            highCoefficient, highMix, sections(a1, a2), bendingA1, bendingA2,
-            constantA1, constantA2, constantN1, constantN2);
-        return std::array<double, 3> { delay, decay, pole };
-    };
-    auto parameters = seed(startDecayRatio, startPoleRatio);
-    double bestNorm = solve.Refine(parameters);
-
-    // This is a Newton solve on a non-convex residual, so it can stall in a
-    // corner of the (decayRatio, poleRatio) box instead of reaching the
-    // near-zero residual a well-posed collocation admits. Which starting
-    // points stall is not a property of the string: at 384 kHz a top-fret
-    // treble stalls at a residual of 0.40 rad from the default start, where
-    // a coarse sweep of the box shows a
-    // solution within 0.014 rad of exact, and moving to the Thiran read
-    // moved which notes land in which basin. So the fallback restarts the
-    // same cheap three-parameter solve from a spread of both starting ratios
-    // and keeps the lowest-residual run.
-    // It costs nothing on a note whose first solve converged: the sweep is
-    // skipped entirely once the residual is below 1e-9.
-    for (const double sweepDecayRatio : { 5.0, 10.0, 20.0 })
-    for (const double sweepPoleRatio : { 1.0, 2.0, 4.0, 8.0 })
-    {
-        if (bestNorm < 1.0e-9)
-            break;
-        auto candidate = seed(sweepDecayRatio, sweepPoleRatio);
-        const double candidateNorm = solve.Refine(candidate);
-        if (candidateNorm < bestNorm)
-        {
-            bestNorm = candidateNorm;
-            parameters = candidate;
-        }
-    }
-
-    calibration.delay = parameters[0];
-    calibration.decayRatio[0] = parameters[1];
-    calibration.poleRatio[0] = parameters[2];
-    filters::SecondOrderAllpassCoefficients(omega0, parameters[1], parameters[2],
-        calibration.a1[0], calibration.a2[0]);
+    calibration.delay = fit.delay;
+    calibration.decayRatio[0] = fit.decayRatio;
+    calibration.poleRatio[0] = fit.poleRatio;
+    calibration.a1[0] = fit.a1;
+    calibration.a2[0] = fit.a2;
     return calibration;
 }
 
@@ -2174,14 +1956,10 @@ DispersionPartials dispersionPartials(
     {
         const auto index = static_cast<std::size_t>(partial - 1);
         const double omega = stretched(partial);
-        const double lossOmega = referenceLossOmega(omega, sampleRate);
+        const LoopLoss loss { broadCoefficient, broadMix, highCoefficient, highMix,
+                              bendingA1, bendingA2, constantA1, constantA2, constantN1, constantN2 };
         partials.omega[index] = omega;
-        partials.fixedLag[index]
-            = mixedOnePolePhase(broadCoefficient, broadMix, lossOmega)
-            + mixedOnePolePhase(highCoefficient, highMix, lossOmega)
-            + bendingLossLag(bendingA1, bendingA2, omega)
-            + constantLossLag(constantA1, constantA2, constantN1,
-                              constantN2, omega)
+        partials.fixedLag[index] = loss.Phase(omega, sampleRate)
             - 2.0 * piDouble * static_cast<double>(partial);
         math::SinCos(omega, partials.sine[index], partials.cosine[index]);
         math::SinCos(2.0 * omega, partials.sine2[index], partials.cosine2[index]);
@@ -6437,10 +6215,10 @@ AculeleEngine::restingStringModels() noexcept
         model.impedance = stringImpedance(parameters_, string, notes[index]) * masterTuneRatio_;
         const float fundamentalT60 = loss.fundamentalT60;
         const float desiredGain = static_cast<float>(math::Pow(0.001, 1.0 / std::max(fundamentalT60 * frequency, 1.0f)));
-        const float lossOmega = static_cast<float>(referenceLossOmega(omega, sampleRate_));
+        const float lossOmega = static_cast<float>(LoopLoss::ReferenceOmega(omega, sampleRate_));
         const float filterGain = magnitudeForOnePoleMix(highCoefficient, model.highMix, lossOmega)
-            * static_cast<float>(bendingLossMagnitude(model.bendingGain, model.bendingA1, model.bendingA2, omega)
-                * constantLossMagnitude(model.constantGain, model.constantA1, model.constantA2,
+            * static_cast<float>(LoopLoss::BendingMagnitude(model.bendingGain, model.bendingA1, model.bendingA2, omega)
+                * LoopLoss::ConstantMagnitude(model.constantGain, model.constantA1, model.constantA2,
                     model.constantN2, omega));
         model.loopGain = clamp(desiredGain / std::max(filterGain, 0.50f), 0.70f, 0.999995f);
     }
@@ -7126,13 +6904,13 @@ void AculeleEngine::configureVoice(Voice& voice, int stringIndex,
                 + (bentTension - tension) / std::max(axialRigidity, 1.0f))),
         lossDesignFrequency, nominalPeriodGain,
         nominalPeriodGain);
-    const float lossOmega = static_cast<float>(referenceLossOmega(omega, sampleRate_));
+    const float lossOmega = static_cast<float>(LoopLoss::ReferenceOmega(omega, sampleRate_));
     const float filterGain = magnitudeForOnePoleMix(
         broadLossCoefficient, broadLoss, lossOmega)
         * magnitudeForOnePoleMix(lowpassCoefficient, mutedHighLoss, lossOmega)
-        * static_cast<float>(bendingLossMagnitude(voice.bendingLossGain,
+        * static_cast<float>(LoopLoss::BendingMagnitude(voice.bendingLossGain,
             voice.bendingLossA1, voice.bendingLossA2, omega)
-            * constantLossMagnitude(voice.constantLossGain, voice.constantLossA1,
+            * LoopLoss::ConstantMagnitude(voice.constantLossGain, voice.constantLossA1,
                 voice.constantLossA2, voice.constantLossN2, omega));
     const float loopGain = desiredPeriodGain / std::max(filterGain, 0.50f);
     for (int polarisation = 0; polarisation < 2; ++polarisation)
@@ -8992,14 +8770,14 @@ void AculeleEngine::updateTailHandLoss(Voice& voice) noexcept
         fundamentalT60 = 1.0f / (1.0f / fundamentalT60 + handRate);
     const float frequency = voice.tailHandFrequency;
     const float omega = twoPi * frequency * inverseSampleRate_;
-    const float lossOmega = static_cast<float>(referenceLossOmega(omega, sampleRate_));
+    const float lossOmega = static_cast<float>(LoopLoss::ReferenceOmega(omega, sampleRate_));
     const auto& loop = voice.tailLoop;
     const float filterGain = magnitudeForOnePoleMix(
         loop.broadLossCoefficient, loop.broadLossMix, lossOmega)
         * magnitudeForOnePoleMix(loop.lowpassCoefficient, mutedHighLoss, lossOmega)
-        * static_cast<float>(bendingLossMagnitude(loop.bendingLossGain,
+        * static_cast<float>(LoopLoss::BendingMagnitude(loop.bendingLossGain,
             loop.bendingLossA1, loop.bendingLossA2, omega)
-            * constantLossMagnitude(loop.constantLossGain, loop.constantLossA1,
+            * LoopLoss::ConstantMagnitude(loop.constantLossGain, loop.constantLossA1,
                 loop.constantLossA2, loop.constantLossN2, omega));
     const float loopGain = static_cast<float>(math::Pow(0.001,
         1.0 / std::max(fundamentalT60 * frequency, 1.0f)))

@@ -25,6 +25,7 @@
 #include "ProtocodusDSP/Filters/Biquad.h"
 #include "ProtocodusDSP/Filters/OnePole.h"
 #include "ProtocodusDSP/Filters/SecondOrderAllpass.h"
+#include "ProtocodusDSP/Filters/StringDispersion.h"
 #include "ProtocodusDSP/Filters/StringLoss.h"
 #include "ProtocodusDSP/Filters/Thiran.h"
 #include "ProtocodusDSP/Math/Builtins.h"
@@ -1900,33 +1901,6 @@ double constantLossMagnitude(double gain, double a1, double a2, double n2,
     return math::Abs(constantLossResponse(gain, a1, a2, n2, omega));
 }
 
-// A fixed-frequency phase basis used only within one collocation solve.
-// Its values are evaluated by the same trig calls as the ordinary phase
-// helper. Coefficient trials retain the original phase arithmetic and wraps.
-struct AllpassPhaseBasis
-{
-    double cosine { 0.0 }, sine { 0.0 }, cosine2 { 0.0 }, sine2 { 0.0 };
-};
-
-double secondOrderAllpassPhase(double a1, double a2,
-                               const AllpassPhaseBasis& basis) noexcept
-{
-    const double cosine = basis.cosine;
-    const double sine = basis.sine;
-    const double cosine2 = basis.cosine2;
-    const double sine2 = basis.sine2;
-    const double numeratorPhase = math::Atan2(
-        -a1 * sine - sine2, a2 + a1 * cosine + cosine2);
-    const double denominatorPhase = math::Atan2(
-        -a1 * sine - a2 * sine2, 1.0 + a1 * cosine + a2 * cosine2);
-    double lag = denominatorPhase - numeratorPhase;
-    while (lag < 0.0)
-        lag += math::kTwoPi;
-    while (lag >= math::kTwoPi)
-        lag -= math::kTwoPi;
-    return lag;
-}
-
 // Up to three passive second-order allpass sections; see calibrateDispersion.
 // A section's pole pair is stored relative to the loop's fundamental, so a
 // bend or a vibrato carries the whole design with the partials it was fitted
@@ -1979,13 +1953,13 @@ double dispersionPhase(const DispersionSections& sections,
 // the pole pair moves it, and then re-derives the tap from its own answer and
 // solves again at that tap.
 double thiranDelayPhase(double samples, int anchor, double omega,
-                         const AllpassPhaseBasis& basis) noexcept
+                         const filters::SecondOrderAllpassBasis& basis) noexcept
 {
     double a1 = 0.0;
     double a2 = 0.0;
     filters::Thiran2Coefficients(samples - static_cast<double>(anchor), a1, a2);
     return static_cast<double>(anchor) * omega
-         + secondOrderAllpassPhase(a1, a2, basis);
+         + basis.Phase(a1, a2);
 }
 
 double tunedLoopDelay(double fundamental, double sampleRate,
@@ -2012,9 +1986,7 @@ double tunedLoopDelay(double fundamental, double sampleRate,
                               3.0,
                               static_cast<double>(delayCapacityForRate(sampleRate) - 3));
     // Every read below is at this one frequency: its trig once.
-    AllpassPhaseBasis basis {};
-    math::SinCos(omega, basis.sine, basis.cosine);
-    math::SinCos(2.0 * omega, basis.sine2, basis.cosine2);
+    const filters::SecondOrderAllpassBasis basis(omega);
     for (int round = 0; round < 3; ++round)
     {
         const int anchor = filters::Thiran2DelayAnchor(delay);
@@ -2086,22 +2058,13 @@ DispersionCalibration collocateDispersion(
         static_cast<double>(highest) - 0.5
     };
 
-    // The integer tap the delay is split at. It is held fixed inside a
-    // solve, so the residual stays smooth in the delay (see
-    // thiranDelayPhase), and re-derived from each answer by solve() below.
-    int splitAnchor = 0;
-    // Everything at the three points that the solve does not move - the
-    // loss filters and the bending loss - is read once.
-    double anchorOmega[3] {};
-    double anchorLag[3] {};
-    AllpassPhaseBasis anchorBasis[3] {};
+    // Each restart uses the same three frequencies and fixed loop losses.
+    std::array<double, 3> anchorOmega {}, anchorLag {};
     for (int index = 0; index < 3; ++index)
     {
         const double omega = stretchedOmega(anchors[index]);
         const double lossOmega = referenceLossOmega(omega, sampleRate);
         anchorOmega[index] = omega;
-        math::SinCos(omega, anchorBasis[index].sine, anchorBasis[index].cosine);
-        math::SinCos(2.0 * omega, anchorBasis[index].sine2, anchorBasis[index].cosine2);
         anchorLag[index] = mixedOnePolePhase(broadCoefficient, broadMix,
                                              lossOmega)
             + mixedOnePolePhase(highCoefficient, highMix, lossOmega)
@@ -2110,159 +2073,20 @@ DispersionCalibration collocateDispersion(
                               constantN2, omega)
             - twoPiDouble * anchors[index];
     }
-    // A residual is the read's lag (the delay alone moves it) plus the
-    // section's (the two ratios alone), so a difference in one reuses the
-    // other's lags, already read at the point it is taken about.
-    const auto readLags = [&] (double delay, double lags[3])
+    const filters::StringDispersionCollocation solve(
+        omega0, delayCapacityForRate(sampleRate) - 3, anchorOmega, anchorLag);
+    const auto seed = [&] (double decay, double pole)
     {
-        for (int index = 0; index < 3; ++index)
-            lags[index] = thiranDelayPhase(delay, splitAnchor,
-                anchorOmega[index], anchorBasis[index]);
-    };
-    const auto sectionLags = [&] (double decayRatio, double poleRatio,
-                                  double lags[3])
-    {
-        double a1 = 0.0;
-        double a2 = 0.0;
-        filters::SecondOrderAllpassCoefficients(omega0, decayRatio, poleRatio, a1, a2);
-        for (int index = 0; index < 3; ++index)
-            lags[index] = secondOrderAllpassPhase(a1, a2, anchorBasis[index]);
-    };
-    const auto combine = [&] (const double read[3], const double section[3],
-                              double residuals[3])
-    {
-        for (int index = 0; index < 3; ++index)
-            residuals[index] = read[index] + section[index] + anchorLag[index];
-    };
-    const auto evaluate = [&] (const double values[3], double residuals[3])
-    {
-        double read[3] {};
-        double section[3] {};
-        readLags(values[0], read);
-        sectionLags(values[1], values[2], section);
-        combine(read, section, residuals);
-    };
-    const auto maximumResidual = [] (const double residuals[3])
-    {
-        return std::max({ math::Abs(residuals[0]), math::Abs(residuals[1]),
-                          math::Abs(residuals[2]) });
-    };
-
-    // Nine damped Gauss-Newton steps on (delay, decayRatio, poleRatio)
-    // against the three collocation residuals, at the tap splitAnchor
-    // currently holds. The delay is free: the pole pair's own lag at the
-    // fundamental moves it by several samples from the starting point, so a
-    // solve that could not leave its tap's fraction band could not converge.
-    constexpr double steps[] { 0.02, 0.01, 0.01 };
-    const auto refine = [&] (double values[3])
-    {
-        // An accepted step's lags are the next iteration's starting point.
-        double read[3] {};
-        double section[3] {};
-        readLags(values[0], read);
-        sectionLags(values[1], values[2], section);
-        for (int iteration = 0; iteration < 9; ++iteration)
-        {
-            double residuals[3] {};
-            combine(read, section, residuals);
-            const double oldNorm = maximumResidual(residuals);
-            if (oldNorm < 1.0e-10)
-                break;
-
-            double jacobian[3][3] {};
-            for (int column = 0; column < 3; ++column)
-            {
-                double higherResiduals[3] {};
-                double lowerResiduals[3] {};
-                double moved[3] {};
-                if (column == 0)
-                {
-                    readLags(values[0] + steps[0], moved);
-                    combine(moved, section, higherResiduals);
-                    readLags(values[0] - steps[0], moved);
-                    combine(moved, section, lowerResiduals);
-                }
-                else
-                {
-                    double higher[] { values[1], values[2] };
-                    double lower[] { values[1], values[2] };
-                    higher[column - 1] += steps[column];
-                    lower[column - 1] -= steps[column];
-                    sectionLags(higher[0], higher[1], moved);
-                    combine(read, moved, higherResiduals);
-                    sectionLags(lower[0], lower[1], moved);
-                    combine(read, moved, lowerResiduals);
-                }
-                for (int row = 0; row < 3; ++row)
-                    jacobian[row][column] = (higherResiduals[row]
-                        - lowerResiduals[row]) / (2.0 * steps[column]);
-            }
-
-            const double rhs[] { -residuals[0], -residuals[1], -residuals[2] };
-            double update[3] {};
-            if (!math::SolveLinearSystem(jacobian, rhs, update, 1.0e-13))
-                break;
-
-            bool accepted = false;
-            for (double amount = 1.0; amount >= 0.03125; amount *= 0.5)
-            {
-                double candidate[] {
-                    std::clamp(values[0] + amount * update[0], 3.0,
-                        static_cast<double>(delayCapacityForRate(sampleRate) - 3)),
-                    std::clamp(values[1] + amount * update[1], 0.1, 30.0),
-                    std::clamp(values[2] + amount * update[2], 0.05, 15.0)
-                };
-                double candidateRead[3] {};
-                double candidateSection[3] {};
-                double candidateResiduals[3] {};
-                readLags(candidate[0], candidateRead);
-                sectionLags(candidate[1], candidate[2], candidateSection);
-                combine(candidateRead, candidateSection, candidateResiduals);
-                if (maximumResidual(candidateResiduals) < oldNorm)
-                {
-                    std::copy(std::begin(candidate), std::end(candidate),
-                        values);
-                    std::copy(std::begin(candidateRead), std::end(candidateRead), read);
-                    std::copy(std::begin(candidateSection), std::end(candidateSection),
-                              section);
-                    accepted = true;
-                    break;
-                }
-            }
-            if (!accepted)
-                break;
-        }
-    };
-    // Re-derive the tap from the answer and solve again if it moved, so the
-    // split the collocation was fitted at is the split the loop reads with.
-    // The first round starts from a tap the pole pair has not yet moved the
-    // delay off, so it is the one that walks; the second finds its own
-    // answer's tap unchanged and only trims the delay by about a thousandth
-    // of a sample.
-    const auto solve = [&] (double values[3])
-    {
-        for (int round = 0; round < 4; ++round)
-        {
-            splitAnchor = filters::Thiran2DelayAnchor(values[0]);
-            refine(values);
-            if (filters::Thiran2DelayAnchor(values[0]) == splitAnchor)
-                break;
-        }
-        splitAnchor = filters::Thiran2DelayAnchor(values[0]);
-    };
-
-    double parameters[] { 128.0, startDecayRatio, startPoleRatio };
-    {
-        double a1 = 0.0;
-        double a2 = 0.0;
-        filters::SecondOrderAllpassCoefficients(
-            omega0, parameters[1], parameters[2], a1, a2);
-        parameters[0] = tunedLoopDelay(
+        double a1 = 0.0, a2 = 0.0;
+        filters::SecondOrderAllpassCoefficients(omega0, decay, pole, a1, a2);
+        const double delay = tunedLoopDelay(
             fundamental, sampleRate, broadCoefficient, broadMix,
             highCoefficient, highMix, sections(a1, a2), bendingA1, bendingA2,
             constantA1, constantA2, constantN1, constantN2);
-    }
-    solve(parameters);
+        return std::array<double, 3> { delay, decay, pole };
+    };
+    auto parameters = seed(startDecayRatio, startPoleRatio);
+    double bestNorm = solve.Refine(parameters);
 
     // This is a Newton solve on a non-convex residual, so it can stall in a
     // corner of the (decayRatio, poleRatio) box instead of reaching the
@@ -2276,42 +2100,18 @@ DispersionCalibration collocateDispersion(
     // and keeps the lowest-residual run.
     // It costs nothing on a note whose first solve converged: the sweep is
     // skipped entirely once the residual is below 1e-9.
+    for (const double sweepDecayRatio : { 5.0, 10.0, 20.0 })
+    for (const double sweepPoleRatio : { 1.0, 2.0, 4.0, 8.0 })
     {
-        double residuals[3] {};
-        evaluate(parameters, residuals);
-        double bestNorm = maximumResidual(residuals);
-        int bestAnchor = splitAnchor;
-        for (const double sweepDecayRatio : { 5.0, 10.0, 20.0 })
-        for (const double sweepPoleRatio : { 1.0, 2.0, 4.0, 8.0 })
+        if (bestNorm < 1.0e-9)
+            break;
+        auto candidate = seed(sweepDecayRatio, sweepPoleRatio);
+        const double candidateNorm = solve.Refine(candidate);
+        if (candidateNorm < bestNorm)
         {
-            if (bestNorm < 1.0e-9)
-                break;
-            double a1 = 0.0;
-            double a2 = 0.0;
-            filters::SecondOrderAllpassCoefficients(
-                omega0, sweepDecayRatio, sweepPoleRatio, a1, a2);
-            double candidate[] {
-                tunedLoopDelay(fundamental, sampleRate, broadCoefficient,
-                    broadMix, highCoefficient, highMix, sections(a1, a2),
-                    bendingA1, bendingA2, constantA1, constantA2, constantN1,
-            constantN2),
-                sweepDecayRatio, sweepPoleRatio
-            };
-            solve(candidate);
-            double candidateResiduals[3] {};
-            evaluate(candidate, candidateResiduals);
-            const double candidateNorm = maximumResidual(candidateResiduals);
-            if (candidateNorm < bestNorm)
-            {
-                bestNorm = candidateNorm;
-                bestAnchor = splitAnchor;
-                std::copy(std::begin(candidate), std::end(candidate),
-                    parameters);
-            }
+            bestNorm = candidateNorm;
+            parameters = candidate;
         }
-        // Every candidate is compared at its own tap, which is the tap the
-        // loop would read it with; the winner's has to be put back.
-        splitAnchor = bestAnchor;
     }
 
     calibration.delay = parameters[0];
@@ -4481,7 +4281,7 @@ void AculeleEngine::prepare(double sampleRate, int)
         / (0.040f * static_cast<float>(sampleRate_));
     bridgeLoadFadeStep_ = 1.0f
         / (0.020f * static_cast<float>(sampleRate_));
-    room_.prepare(sampleRate_, performanceRealism_.directionalRoom,
+    room_.Prepare(sampleRate_, performanceRealism_.directionalRoom,
                   performanceRealism_.roomRateConversion);
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
     bodyBank_.simdTier = detectBodySimdTier();
@@ -4624,7 +4424,7 @@ void AculeleEngine::resetSoundState() noexcept
     micDelayIndex_ = 0;
     mainOutput_.Reset();
     piezoOutput_.Reset();
-    room_.reset();
+    room_.Reset();
     for (auto& voice : voices_)
     {
         voice.stringAxialForce.clear();
@@ -4832,7 +4632,7 @@ void AculeleEngine::setPerformanceRealism(
     {
         if (bodyLoadingChanged)
             prepareBodyConfigurations();
-        room_.prepare(sampleRate_, performanceRealism_.directionalRoom,
+        room_.Prepare(sampleRate_, performanceRealism_.directionalRoom,
                       performanceRealism_.roomRateConversion);
         reset();
     }
@@ -16236,7 +16036,7 @@ void AculeleEngine::process(float* left, float* right, const OutputBuses& buses,
                 // Keep the room warm before that gain and scale its return
                 // with the dry microphones, so automation preserves their
                 // balance and a mute also silences an existing room tail.
-                room_.process(roomSend_ * 0.5f
+                room_.Process(roomSend_ * 0.5f
                                   * (reference * dryLeft + reference * dryRight),
                               wetLeft, wetRight);
                 const float wetMid = 0.5f * (wetLeft + wetRight);
@@ -16336,166 +16136,6 @@ void AculeleEngine::process(float* left, float* right, const OutputBuses& buses,
         // use the same absolute sample as a note-on issued between blocks.
         ++sampleClock_;
     }
-}
-
-void AculeleEngine::RoomAmbience::prepare(double hostRate,
-    bool directionalReflections, bool correctedRateConversion) noexcept
-{
-    using RoomDesign = protocodus::dsp::reverbs::AcousticCaptureRoomDesign;
-    rateConversion = correctedRateConversion;
-    decimation = std::max(1, static_cast<int>(math::Ceil(hostRate / RoomDesign::kMaximumRate)));
-    inverseDecimation = 1.0f / static_cast<float>(decimation);
-    const double rate = hostRate / decimation;
-    const int conversionDelay = rateConversion && decimation > 1 ? converterOrder : 0;
-    if (conversionDelay != 0)
-    {
-        // A passband through 3/8 of the internal rate, and at least 75 dB
-        // rejection from its Nyquist onwards. Unlike a box average / linear
-        // hold, the pair does not impose an extra sinc-cubed guitar EQ.
-        converterLength = converterOrder * decimation + 1;
-        const int order = converterLength - 1;
-        const double cutoff = 0.4375 / decimation;
-        double sum = 0.0;
-        for (int index = 0; index <= order; ++index)
-        {
-            const double offset = index - 0.5 * order;
-            const double window = 0.42 - 0.5 * math::Cos(2.0 * piDouble * index / order)
-                + 0.08 * math::Cos(4.0 * piDouble * index / order);
-            const double sinc = offset == 0.0 ? 2.0 * cutoff
-                : math::Sin(2.0 * piDouble * cutoff * offset) / (piDouble * offset);
-            const double coefficient = window * sinc;
-            converterCoefficients[static_cast<std::size_t>(index)]
-                = static_cast<float>(coefficient);
-            sum += coefficient;
-        }
-        for (int index = 0; index <= order; ++index)
-            converterCoefficients[static_cast<std::size_t>(index)]
-                = static_cast<float>(converterCoefficients[static_cast<std::size_t>(index)] / sum);
-        for (int part = 0; part < decimation; ++part)
-        {
-            auto& coefficients = converterPhases[static_cast<std::size_t>(part)];
-            coefficients.fill(0.0);
-            double phaseSum = 0.0;
-            for (int index = part; index <= order; index += decimation)
-                phaseSum += converterCoefficients[static_cast<std::size_t>(index)];
-            // Normalise each branch's DC gain, rather than inheriting the
-            // small phase-dependent gain from the window's truncation.
-            for (int index = part; index <= order; index += decimation)
-                coefficients[static_cast<std::size_t>(index / decimation)]
-                    = static_cast<float>(converterCoefficients[static_cast<std::size_t>(index)] / phaseSum);
-        }
-    }
-    prepareWet(hostRate, rate, conversionDelay, directionalReflections, rateConversion);
-    resetConverter();
-}
-
-void AculeleEngine::RoomAmbience::reset() noexcept
-{
-    resetWet();
-    resetConverter();
-}
-
-void AculeleEngine::RoomAmbience::resetConverter() noexcept
-{
-    phase = 0;
-    accumulator = 0.0f;
-    previousLeft = previousRight = 0.0f;
-    converterInput.fill(0.0);
-    for (auto& pair : converterStereo)
-        pair = { 0.0, 0.0 };
-    converterInputHead = converterOutputHead = 0;
-}
-
-void AculeleEngine::RoomAmbience::process(float input, float& left,
-                                          float& right) noexcept
-{
-    // A room that has rung out holds exact zeros everywhere, so silence in
-    // is silence out without running it.
-    if (!active && input == 0.0f)
-    {
-        left = right = 0.0f;
-        return;
-    }
-    active = true;
-    if (rateConversion && decimation > 1)
-    {
-        converterInput[static_cast<std::size_t>(converterInputHead)]
-            = converterInput[static_cast<std::size_t>(converterInputHead + converterLength)]
-            = input;
-        if (phase == 0)
-        {
-            // The newest sample first: coefficient k takes the sample k old.
-            const double* samples = converterInput.data() + converterInputHead + converterLength;
-            // Four running sums taking the taps in turn: one sum waited on
-            // each of its 129 or more additions before the next. Each product
-            // of two floats is exact in double; only the order of the double
-            // additions changes, by about 1e-16 of the sum, which the float
-            // below almost always rounds away.
-            const auto tap = [&] (int coefficient)
-            {
-                return static_cast<double>(converterCoefficients[static_cast<std::size_t>(coefficient)])
-                    * samples[-coefficient];
-            };
-            double sum0 = 0.0, sum1 = 0.0, sum2 = 0.0, sum3 = 0.0;
-            int coefficient = 0;
-            for (; coefficient + 3 < converterLength; coefficient += 4)
-            {
-                sum0 += tap(coefficient);
-                sum1 += tap(coefficient + 1);
-                sum2 += tap(coefficient + 2);
-                sum3 += tap(coefficient + 3);
-            }
-            for (; coefficient < converterLength; ++coefficient)
-                sum0 += tap(coefficient);
-            const double filtered = (sum0 + sum1) + (sum2 + sum3);
-            step(filterInput(static_cast<float>(filtered)));
-            converterOutputHead = converterOutputHead == converterOrder
-                ? 0 : converterOutputHead + 1;
-            converterStereo[static_cast<std::size_t>(converterOutputHead)]
-                = converterStereo[static_cast<std::size_t>(converterOutputHead
-                                                           + converterOrder + 1)]
-                = { currentLeft, currentRight };
-        }
-        converterInputHead = converterInputHead + 1 == converterLength
-            ? 0 : converterInputHead + 1;
-        const auto& coefficients = converterPhases[static_cast<std::size_t>(phase)];
-        // The newest pair first: coefficient k takes the pair k samples old.
-        const auto* pairs = converterStereo[static_cast<std::size_t>(
-            converterOutputHead + converterOrder + 1)].data();
-        const auto tap = [&] (std::size_t coefficient)
-        {
-            return math::Double2::Splat(coefficients[coefficient])
-                * math::Double2::Load(pairs - 2 * coefficient);
-        };
-        math::Double2 even = math::Double2::Splat(0.0);
-        math::Double2 odd = math::Double2::Splat(0.0);
-        std::size_t coefficient = 0;
-        for (; coefficient + 1 < coefficients.size(); coefficient += 2)
-        {
-            even += tap(coefficient);
-            odd += tap(coefficient + 1);
-        }
-        for (; coefficient < coefficients.size(); ++coefficient)
-            even += tap(coefficient);
-        const math::Double2 sum = even + odd;
-        left = static_cast<float>(sum[0]);
-        right = static_cast<float>(sum[1]);
-        phase = phase + 1 == decimation ? 0 : phase + 1;
-        return;
-    }
-    accumulator += filterInput(input);
-    if (++phase >= decimation)
-    {
-        phase = 0;
-        previousLeft = currentLeft;
-        previousRight = currentRight;
-        step(accumulator * inverseDecimation);
-        accumulator = 0.0f;
-    }
-    // Across a decimated step the output moves linearly to the new sample.
-    const float share = static_cast<float>(phase + 1) * inverseDecimation;
-    left = previousLeft + share * (currentLeft - previousLeft);
-    right = previousRight + share * (currentRight - previousRight);
 }
 
 void AculeleEngine::processIdleFlush(float samplePeak) noexcept

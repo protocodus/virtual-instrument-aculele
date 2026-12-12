@@ -35,13 +35,16 @@ namespace protocodus::dsp::reverbs
 {
 struct AcousticCaptureRoomTestAccess
 {
-    static bool stateFinite(const AcousticCaptureRoom& room)
+    static bool stateFinite(const MultirateCaptureRoom& room)
     {
         return finite(room.lines) && finite(room.absorptionState)
             && finite(room.early) && finite(room.diffusers)
             && finite(room.sideHighpassState) && finite(room.inputState)
             && finite(room.earlyLeft) && finite(room.earlyRight)
-            && finite(room.currentLeft) && finite(room.currentRight);
+            && finite(room.currentLeft) && finite(room.currentRight)
+            && finite(room.converterInput) && finite(room.converterStereo)
+            && finite(room.accumulator)
+            && finite(room.previousLeft) && finite(room.previousRight);
     }
 
     static bool excited(const AcousticCaptureRoom& room)
@@ -91,10 +94,7 @@ struct AculeleEngineTestAccess
     static bool roomFinite(const AculeleEngine& engine)
     {
         const auto& room = engine.room_;
-        return protocodus::dsp::reverbs::AcousticCaptureRoomTestAccess::stateFinite(room)
-            && finite(room.converterInput) && finite(room.converterStereo)
-            && finite(room.accumulator)
-            && finite(room.previousLeft) && finite(room.previousRight);
+        return protocodus::dsp::reverbs::AcousticCaptureRoomTestAccess::stateFinite(room);
     }
 
     static bool roomExcited(const AculeleEngine& engine)

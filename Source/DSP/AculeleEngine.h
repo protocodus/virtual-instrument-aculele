@@ -2316,41 +2316,7 @@ private:
     // output a stereo pair, energy-normalised at prepare for approximately
     // stable direct-to-reverberant level across rates. Its absorption keeps
     // the 48 kHz reference decay at DC and 8 kHz (fs/4 below 32 kHz).
-    struct RoomAmbience : protocodus::dsp::reverbs::AcousticCaptureRoom
-    {
-        // The input and reconstruction FIRs each span 64 internal samples.
-        static constexpr int converterOrder = 64;
-        static constexpr int maximumDecimation = 12; // through 768 kHz
-        static constexpr int converterCapacity = converterOrder * maximumDecimation + 1;
-
-        bool rateConversion { false };
-        int decimation { 1 };
-        float inverseDecimation { 1.0f };
-        int phase { 0 };
-        float accumulator { 0.0f };
-        float previousLeft { 0.0f }, previousRight { 0.0f };
-        int converterLength { 1 };
-        int converterInputHead { 0 }, converterOutputHead { 0 };
-        std::array<float, converterCapacity> converterCoefficients {};
-        // The room's input as doubles, written twice, converterLength apart,
-        // so the newest converterLength samples are one run of memory.
-        std::array<double, 2 * converterCapacity> converterInput {};
-        // Each phase's float coefficients, held as doubles (exactly) to
-        // multiply both outputs' doubles.
-        std::array<std::array<double, converterOrder + 1>, maximumDecimation>
-            converterPhases {};
-        // The room's outputs, left and right side by side, as doubles. The
-        // ring is written twice, a ring's length apart, so its newest
-        // converterOrder + 1 pairs are always one run of memory.
-        std::array<std::array<double, 2>, 2 * (converterOrder + 1)> converterStereo {};
-
-        void prepare(double hostRate, bool directionalReflections = false,
-                     bool correctedRateConversion = false) noexcept;
-        void resetFilterStates() noexcept;
-        void reset() noexcept;
-        void resetConverter() noexcept;
-        void process(float input, float& left, float& right) noexcept;
-    };
+    using RoomAmbience = protocodus::dsp::reverbs::MultirateCaptureRoom;
 
     static constexpr int piezoPipelineSamples = outputLatency;
     // Heijink and Meulenbroek, "On the Complexity of Classical Guitar

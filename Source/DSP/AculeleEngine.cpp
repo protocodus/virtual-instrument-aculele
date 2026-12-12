@@ -35,6 +35,7 @@
 #include "ProtocodusDSP/Math/FastMath.h"
 #include "ProtocodusDSP/Math/LinearAlgebra.h"
 #include "ProtocodusDSP/Math/NoiseCurve.h"
+#include "ProtocodusDSP/Math/RandomBits.h"
 #include "ProtocodusDSP/Math/Simd.h"
 #include "ProtocodusDSP/Pickups/PickBendingProfile.h"
 
@@ -5124,7 +5125,7 @@ void AculeleEngine::buildBodyConfiguration(BodyConfiguration& configuration,
     std::uint32_t seed = 0x9e3779b9u;
     const auto random = [&seed] ()
     {
-        seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
+        seed = math::XorShift32(seed);
         return static_cast<float>(seed) * (1.0f / 4294967296.0f);
     };
     // The measured banks stop where their fit stopped (10 kHz before the
@@ -7479,9 +7480,7 @@ namespace
 {
 float xorshiftNoise(std::uint32_t& state) noexcept
 {
-    state ^= state << 13;
-    state ^= state >> 17;
-    state ^= state << 5;
+    state = math::XorShift32(state);
     state = state == 0 ? 0x6d2b79f5u : state;
     return static_cast<float>(static_cast<std::int32_t>(state))
          / static_cast<float>(std::numeric_limits<std::int32_t>::max());
@@ -8099,12 +8098,7 @@ void AculeleEngine::initialisePluck(Voice& voice, int stringIndex,
     if (nail && nominalShare > 0.0f)
     {
         constexpr float nailShareOctaves = 1.75f;
-        std::uint32_t hash = (voice.randomState ^ 0x5bd1e995u) * 0x9e3779b9u;
-        hash ^= hash >> 16;
-        hash *= 0x7feb352du;
-        hash ^= hash >> 15;
-        hash *= 0x846ca68bu;
-        hash ^= hash >> 16;
+        const auto hash = math::Mix32((voice.randomState ^ 0x5bd1e995u) * 0x9e3779b9u);
         const float draw = 2.0f * static_cast<float>(hash) / 4294967295.0f - 1.0f;
         releaseShare = nominalShare * math::Exp2(nailShareOctaves * draw);
         nailShareGain = math::Sqrt(math::Sqrt(

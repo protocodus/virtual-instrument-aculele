@@ -2,6 +2,7 @@
 
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/FastMath.h"
+#include "ProtocodusDSP/Math/RandomBits.h"
 
 #include <algorithm>
 #include <array>
@@ -156,9 +157,7 @@ private:
 
     static float draw(std::uint32_t& state) noexcept
     {
-        state ^= state << 13;
-        state ^= state >> 17;
-        state ^= state << 5;
+        state = protocodus::dsp::math::XorShift32(state);
         return static_cast<float>(state >> 8) / 8388608.0f - 1.0f;
     }
 

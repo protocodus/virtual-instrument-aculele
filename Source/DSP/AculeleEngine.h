@@ -2013,8 +2013,6 @@ private:
     static void conditionRepluckContact(StringLoop& loop, float position,
                                          bool stopVelocity = false) noexcept;
     void retainRepluckArrivals(Voice& voice) noexcept;
-    static float alignedRepluckIncrement(const StringLoop& fresh,
-        const StringLoop& previous, int age) noexcept;
     static std::array<double, 2> repluckIncrementWork(const StringLoop& fresh,
         const StringLoop& previous, float* alignedIncrements = nullptr) noexcept;
     static void mergeRepluckLoop(StringLoop& fresh, StringLoop& previous,

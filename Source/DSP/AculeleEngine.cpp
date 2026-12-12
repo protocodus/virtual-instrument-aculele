@@ -15,7 +15,6 @@
 #include "StudioCaptureData.h"
 #include "StudioCaptureLoudnessData.h"
 #include "PlayerBodyLoading.h"
-#include "PickBendingProfile.h"
 
 // 1 restores Acustra's guitar capture contour (guitarCaptureContour below).
 #ifndef ACULELE_GUITAR_CAPTURE_CONTOUR
@@ -34,6 +33,7 @@
 #include "ProtocodusDSP/Math/FastMath.h"
 #include "ProtocodusDSP/Math/LinearAlgebra.h"
 #include "ProtocodusDSP/Math/Simd.h"
+#include "ProtocodusDSP/Pickups/PickBendingProfile.h"
 
 #include <algorithm>
 #include <cassert>
@@ -3308,7 +3308,7 @@ void AculeleEngine::StringLoop::reset() noexcept
     bendingLossSeed = false;
     constantLossSeed = false;
     secondDispersionZeroHistory = thirdDispersionZeroHistory = 0;
-    bridgeDerivative.reset();
+    bridgeDerivative.Reset();
     derivativeNeedsPriming = true;
     derivativeCrossesContact = false;
     appliedReleaseGain = 1.0f;
@@ -3406,7 +3406,7 @@ void AculeleEngine::StringLoop::settle() noexcept
 {
     delay.fill(0.0f);
     resetFilterStates();
-    bridgeDerivative.reset();
+    bridgeDerivative.Reset();
     // A hand still on the string keeps its contact; what it remembers of
     // the wave goes with the wave.
     gestureContact.memory = 0.0f;
@@ -3483,7 +3483,7 @@ ACULELE_FORCED_INLINE float AculeleEngine::StringLoop::bridgeVelocity(
 {
     if (derivativeNeedsPriming)
     {
-        bridgeDerivative.reset(incident);
+        bridgeDerivative.Reset(incident);
         derivativeNeedsPriming = false;
         derivativeCrossesContact = false;
     }
@@ -3491,7 +3491,7 @@ ACULELE_FORCED_INLINE float AculeleEngine::StringLoop::bridgeVelocity(
     {
         derivativeCrossesContact = false;
         derivativeCrossesRelease = false;
-        return bridgeDerivative.processAcrossStep(incident, sampleRateRatio);
+        return bridgeDerivative.ProcessAcrossStep(incident, sampleRateRatio);
     }
     else if (derivativeCrossesRelease)
     {
@@ -3501,73 +3501,12 @@ ACULELE_FORCED_INLINE float AculeleEngine::StringLoop::bridgeVelocity(
         // it does not move it, so the step is not motion either.
         derivativeCrossesRelease = false;
         derivativeCrossesContact = false;
-        return bridgeDerivative.processAcrossRelease(
+        return bridgeDerivative.ProcessAcrossRelease(
             incident, sampleRateRatio);
     }
-    return bridgeDerivative.process(incident, sampleRateRatio);
-}
-
-ACULELE_FORCED_INLINE float AculeleEngine::FixedDerivative::process(float input,
-                                              float sampleRateRatio) noexcept
-{
-    history[static_cast<std::size_t>(index)] = input;
-    // sampleRateRatio samples span exactly the 48 kHz reference period, so
-    // this finite difference already has one host-rate-independent scale.
-    const auto rateBits = math::BitsOf(sampleRateRatio);
-    if (!geometryValid || rateBits != geometryRateBits)
-    {
-        const float historyDelay = AculeleEngine::clamp(
-            sampleRateRatio, 0.1f, ACULELE_EXTENDED_SAMPLE_RATES ? 16.0f : 8.0f);
-        geometryWhole = static_cast<int>(historyDelay);
-        geometryFraction = historyDelay - static_cast<float>(geometryWhole);
-        geometryRateBits = rateBits;
-        geometryValid = true;
-    }
-    const int whole = geometryWhole;
-    const float fraction = geometryFraction;
-    const auto at = [&] (int samplesAgo)
-    {
-        const unsigned readIndex = (static_cast<unsigned>(index)
-            - static_cast<unsigned>(samplesAgo)) & historyMask;
-        return history[readIndex];
-    };
-    const float first = at(whole);
-    const float delayed = first + fraction * (at(whole + 1) - first);
-    index = static_cast<int>((static_cast<unsigned>(index) + 1) & historyMask);
-    return input - delayed;
+    return bridgeDerivative.Process(incident, sampleRateRatio);
 }
 ACULELE_FORCED_INLINE_END
-
-float AculeleEngine::FixedDerivative::processAcrossRelease(
-    float input, float sampleRateRatio) noexcept
-{
-    int previous = index - 1;
-    while (previous < 0)
-        previous += static_cast<int>(history.size());
-    const float shift = input - history[static_cast<std::size_t>(previous)];
-    for (auto& value : history)
-        value += shift;
-    return process(input, sampleRateRatio);
-}
-
-float AculeleEngine::FixedDerivative::processAcrossStep(
-    float input, float sampleRateRatio) noexcept
-{
-    int previous = index - 1;
-    while (previous < 0)
-        previous += static_cast<int>(history.size());
-    int earlier = previous - 1;
-    while (earlier < 0)
-        earlier += static_cast<int>(history.size());
-    // Where the wave would have been had nothing stepped: the last two
-    // samples' line carried one sample on.
-    const float extrapolated = 2.0f * history[static_cast<std::size_t>(previous)]
-        - history[static_cast<std::size_t>(earlier)];
-    const float shift = input - extrapolated;
-    for (auto& value : history)
-        value += shift;
-    return process(input, sampleRateRatio);
-}
 
 ACULELE_FORCED_INLINE_BEGIN
 ACULELE_FORCED_INLINE double AculeleEngine::StringLoop::readDelay(float samples) noexcept
@@ -4736,18 +4675,18 @@ void AculeleEngine::resetSoundState() noexcept
         voice.releaseStepRise = voice.releaseStepForce
             = voice.releaseStepLevel = voice.releaseStepHeld = 0.0f;
     }
-    piezoForceDerivative_.reset();
+    piezoForceDerivative_.Reset();
     lastPiezoWave_ = lastPiezoForce_ = 0.0f;
     lastPiezoImpedanceSum_ = lastPiezoImpedanceMoment_ = 0.0f;
     bridgeLoad_.reset();
     for (auto& derivative : bridgePowerDerivatives_)
-        derivative.reset();
-    bridgeVelocityDerivative_.reset();
-    bridgeRotationDerivative_.reset();
-    bridgeForceDerivative_.reset();
-    bridgeForceMomentDerivative_.reset();
-    bridgeBodyForceDerivative_.reset();
-    bridgeBodyMomentDerivative_.reset();
+        derivative.Reset();
+    bridgeVelocityDerivative_.Reset();
+    bridgeRotationDerivative_.Reset();
+    bridgeForceDerivative_.Reset();
+    bridgeForceMomentDerivative_.Reset();
+    bridgeBodyForceDerivative_.Reset();
+    bridgeBodyMomentDerivative_.Reset();
     lastBridgeVelocity_ = 0.0f;
     lastBridgeReactionForce_ = 0.0f;
     lastBridgeBodyForce_ = 0.0f;
@@ -10728,13 +10667,13 @@ void AculeleEngine::applyPickBendingCompliance(StringLoop& loop, int length,
     const double cornerA = 0.5 * p;
     const double cornerB = 1.0 - 0.5 * p;
     const double scale = -static_cast<double>(height) / (p * (1.0 - p));
-    const pickBending::Profile profile(
+    const protocodus::dsp::pickups::PickBendingProfile profile(
         std::max(static_cast<double>(aperture), 1.0e-9), width);
     const auto increment = [&] (int sample)
     {
         const double phase = static_cast<float>(sample - 1) / static_cast<float>(length)
             - 0.5f * position;
-        return scale * (profile.corner(phase - cornerA) - profile.corner(phase - cornerB));
+        return scale * (profile.Corner(phase - cornerA) - profile.Corner(phase - cornerB));
     };
     const double endpoint = increment(1);
     for (int sample = 1; sample <= length; ++sample)
@@ -12933,14 +12872,14 @@ void AculeleEngine::setBridgeCouplingEnabled(bool enabled) noexcept
     ++voiceConfigurationGeneration_;
     bridgeLoad_.reset();
     for (auto& derivative : bridgePowerDerivatives_)
-        derivative.reset();
-    bridgeVelocityDerivative_.reset();
-    bridgeRotationDerivative_.reset();
-    bridgeForceDerivative_.reset();
-    bridgeForceMomentDerivative_.reset();
-    bridgeBodyForceDerivative_.reset();
-    bridgeBodyMomentDerivative_.reset();
-    piezoForceDerivative_.reset();
+        derivative.Reset();
+    bridgeVelocityDerivative_.Reset();
+    bridgeRotationDerivative_.Reset();
+    bridgeForceDerivative_.Reset();
+    bridgeForceMomentDerivative_.Reset();
+    bridgeBodyForceDerivative_.Reset();
+    bridgeBodyMomentDerivative_.Reset();
+    piezoForceDerivative_.Reset();
     lastBridgeVelocity_ = 0.0f;
     lastBridgeReactionForce_ = 0.0f;
     lastPiezoWave_ = lastPiezoForce_ = 0.0f;
@@ -12969,8 +12908,8 @@ void AculeleEngine::setPortObserversEnabled(bool enabled) noexcept
     // A history that stopped is stale; restart the observers from rest, as
     // reset() does, rather than differencing across the gap.
     for (auto& derivative : bridgePowerDerivatives_)
-        derivative.reset();
-    bridgeForceMomentDerivative_.reset();
+        derivative.Reset();
+    bridgeForceMomentDerivative_.Reset();
     lastBridgePower_ = 0.0f;
     lastBridgeBodyPower_ = 0.0f;
 }
@@ -16183,19 +16122,19 @@ void AculeleEngine::process(float* left, float* right, const OutputBuses& buses,
             && (math::Abs(reactionWave) + math::Abs(bridgeDisplacement)
                 > 1.0e-12f))
         {
-            bridgeVelocityDerivative_.reset(bridgeDisplacement);
-            bridgeRotationDerivative_.reset(bridgeRotation);
-            bridgeForceDerivative_.reset(reactionWave);
-            piezoForceDerivative_.reset(piezoWave);
-            bridgeForceMomentDerivative_.reset(reactionMoment);
-            bridgeBodyForceDerivative_.reset(bodyForceWave);
-            bridgeBodyMomentDerivative_.reset(bodyMomentWave);
+            bridgeVelocityDerivative_.Reset(bridgeDisplacement);
+            bridgeRotationDerivative_.Reset(bridgeRotation);
+            bridgeForceDerivative_.Reset(reactionWave);
+            piezoForceDerivative_.Reset(piezoWave);
+            bridgeForceMomentDerivative_.Reset(reactionMoment);
+            bridgeBodyForceDerivative_.Reset(bodyForceWave);
+            bridgeBodyMomentDerivative_.Reset(bodyMomentWave);
             for (int string = 0; string < stringCount; ++string)
             {
                 auto& voice = voices_[static_cast<std::size_t>(string)];
-                voice.loops[0].bridgeDerivative.reset(
+                voice.loops[0].bridgeDerivative.Reset(
                     verticalIncident[static_cast<std::size_t>(string)]);
-                voice.loops[1].bridgeDerivative.reset(
+                voice.loops[1].bridgeDerivative.Reset(
                     horizontalIncident[static_cast<std::size_t>(string)]);
             }
             bridgeDerivativesNeedPriming_ = false;
@@ -16216,55 +16155,55 @@ void AculeleEngine::process(float* left, float* right, const OutputBuses& buses,
         float bodyMomentRate = 0.0f;
         if (!crossingRelease && !crossingConfigure)
         {
-            lastBridgeVelocity_ = bridgeVelocityDerivative_.process(
+            lastBridgeVelocity_ = bridgeVelocityDerivative_.Process(
                 bridgeDisplacement, sampleRateRatio);
-            bridgeRotationRate = bridgeRotationDerivative_.process(
+            bridgeRotationRate = bridgeRotationDerivative_.Process(
                 bridgeRotation, sampleRateRatio);
-            lastBridgeReactionForce_ = bridgeForceDerivative_.process(
+            lastBridgeReactionForce_ = bridgeForceDerivative_.Process(
                 reactionWave, sampleRateRatio);
-            lastPiezoForce_ = piezoForceDerivative_.process(
+            lastPiezoForce_ = piezoForceDerivative_.Process(
                 piezoWave, sampleRateRatio);
-            lastBridgeBodyForce_ = bridgeBodyForceDerivative_.process(
+            lastBridgeBodyForce_ = bridgeBodyForceDerivative_.Process(
                 bodyForceWave, sampleRateRatio);
-            bodyMomentRate = bridgeBodyMomentDerivative_.process(
+            bodyMomentRate = bridgeBodyMomentDerivative_.Process(
                 bodyMomentWave, sampleRateRatio);
             if (portObserversEnabled_)
-                bridgeForceMomentDerivative_.process(reactionMoment, sampleRateRatio);
+                bridgeForceMomentDerivative_.Process(reactionMoment, sampleRateRatio);
         }
         else if (crossingRelease)
         {
-            lastBridgeVelocity_ = bridgeVelocityDerivative_.processAcrossRelease(
+            lastBridgeVelocity_ = bridgeVelocityDerivative_.ProcessAcrossRelease(
                 bridgeDisplacement, sampleRateRatio);
-            bridgeRotationRate = bridgeRotationDerivative_.processAcrossRelease(
+            bridgeRotationRate = bridgeRotationDerivative_.ProcessAcrossRelease(
                 bridgeRotation, sampleRateRatio);
-            lastBridgeReactionForce_ = bridgeForceDerivative_.processAcrossRelease(
+            lastBridgeReactionForce_ = bridgeForceDerivative_.ProcessAcrossRelease(
                 reactionWave, sampleRateRatio);
-            lastPiezoForce_ = piezoForceDerivative_.processAcrossRelease(
+            lastPiezoForce_ = piezoForceDerivative_.ProcessAcrossRelease(
                 piezoWave, sampleRateRatio);
-            lastBridgeBodyForce_ = bridgeBodyForceDerivative_.processAcrossRelease(
+            lastBridgeBodyForce_ = bridgeBodyForceDerivative_.ProcessAcrossRelease(
                 bodyForceWave, sampleRateRatio);
-            bodyMomentRate = bridgeBodyMomentDerivative_.processAcrossRelease(
+            bodyMomentRate = bridgeBodyMomentDerivative_.ProcessAcrossRelease(
                 bodyMomentWave, sampleRateRatio);
             if (portObserversEnabled_)
-                bridgeForceMomentDerivative_.processAcrossRelease(
+                bridgeForceMomentDerivative_.ProcessAcrossRelease(
                     reactionMoment, sampleRateRatio);
         }
         else
         {
-            lastBridgeVelocity_ = bridgeVelocityDerivative_.processAcrossStep(
+            lastBridgeVelocity_ = bridgeVelocityDerivative_.ProcessAcrossStep(
                 bridgeDisplacement, sampleRateRatio);
-            bridgeRotationRate = bridgeRotationDerivative_.processAcrossStep(
+            bridgeRotationRate = bridgeRotationDerivative_.ProcessAcrossStep(
                 bridgeRotation, sampleRateRatio);
-            lastBridgeReactionForce_ = bridgeForceDerivative_.processAcrossStep(
+            lastBridgeReactionForce_ = bridgeForceDerivative_.ProcessAcrossStep(
                 reactionWave, sampleRateRatio);
-            lastPiezoForce_ = piezoForceDerivative_.processAcrossStep(
+            lastPiezoForce_ = piezoForceDerivative_.ProcessAcrossStep(
                 piezoWave, sampleRateRatio);
-            lastBridgeBodyForce_ = bridgeBodyForceDerivative_.processAcrossStep(
+            lastBridgeBodyForce_ = bridgeBodyForceDerivative_.ProcessAcrossStep(
                 bodyForceWave, sampleRateRatio);
-            bodyMomentRate = bridgeBodyMomentDerivative_.processAcrossStep(
+            bodyMomentRate = bridgeBodyMomentDerivative_.ProcessAcrossStep(
                 bodyMomentWave, sampleRateRatio);
             if (portObserversEnabled_)
-                bridgeForceMomentDerivative_.processAcrossStep(
+                bridgeForceMomentDerivative_.ProcessAcrossStep(
                     reactionMoment, sampleRateRatio);
         }
         // Everything from here to the voices is observation only - the total
@@ -16286,7 +16225,7 @@ void AculeleEngine::process(float* left, float* right, const OutputBuses& buses,
             };
             std::array<float, 6> portRates {};
             for (std::size_t index = 0; index < portWaves.size(); ++index)
-                portRates[index] = bridgePowerDerivatives_[index].process(
+                portRates[index] = bridgePowerDerivatives_[index].Process(
                     portWaves[index], sampleRateRatio);
             lastBridgePower_ = portRates[0] * portRates[2]
                              + portRates[1] * portRates[3];

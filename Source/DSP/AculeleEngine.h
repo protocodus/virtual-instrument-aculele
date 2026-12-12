@@ -13,6 +13,7 @@
 #include "OutputStage.h"
 #include "PerformanceRealism.h"
 #include "ProtocodusDSP/Circuits/PiezoPreamp.h"
+#include "ProtocodusDSP/Filters/FixedDerivative.h"
 #include "ProtocodusDSP/Filters/SecondOrderAllpass.h"
 #include "ProtocodusDSP/Math/Complex.h"
 #include "ProtocodusDSP/Reverbs/AcousticCaptureRoom.h"
@@ -833,45 +834,11 @@ private:
         void reset() noexcept { Reset(); }
     };
 
-    struct FixedDerivative
-    {
-        // The longest reference delay needs nine (extended: seventeen)
-        // samples of history. A power-of-two ring makes both reads and the
-        // write wrap one mask.
-        static constexpr unsigned historyMask = ACULELE_EXTENDED_SAMPLE_RATES ? 31 : 15;
-        std::array<float, historyMask + 1> history {};
-        int index { 0 };
-        // The reference-delay geometry depends only on the host rate. Keep
-        // its exact result while that rate is unchanged; history still
-        // advances for every call, including release/contact crossings.
-        std::uint32_t geometryRateBits { 0 };
-        int geometryWhole { 0 };
-        float geometryFraction { 0.0f };
-        bool geometryValid { false };
-
-        void reset(float value = 0.0f) noexcept
-        {
-            // Reset the signal history; the rate-only geometry remains valid.
-            history.fill(value);
-            index = 0;
-        }
-        ACULELE_ALWAYS_INLINE float process(float input, float sampleRateRatio) noexcept;
-        // A released shape entering the junction moves the wave variable
-        // without the bridge having moved: the shape was standing on the
-        // string before the finger let go. Re-reference the history to the
-        // new level so this sample reads no step - at 48 kHz exactly zero
-        // motion, at other rates the history's own interpolated remainder -
-        // and the samples after it are differences again.
-        float processAcrossRelease(float input, float sampleRateRatio) noexcept;
-        // A construction change (strings, tuning, the bridge) steps the
-        // junction's wave variables while the bridge keeps moving.
-        // Re-reference the history to the step's linear extrapolation, so
-        // this sample reports the motion the bridge already had - the
-        // previous sample's - at every rate, and the samples after it are
-        // differences again. processAcrossRelease reports none, a one-sample
-        // hole in every bridge force that sounded as a tick (audit F14).
-        float processAcrossStep(float input, float sampleRateRatio) noexcept;
-    };
+    // Differences span one 48 kHz reference period. A release only shifts
+    // the wave level. A construction step must preserve the preceding slope
+    // or the one-sample hole in the bridge force clicks (audit F14).
+    using FixedDerivative = protocodus::dsp::filters::FixedDerivative<
+        ACULELE_EXTENDED_SAMPLE_RATES ? 16 : 8>;
 
     // A string loop apart from its delay line, so that a retained wave can
     // take the state whole and only the part of the line its reads reach
@@ -2545,7 +2512,7 @@ private:
     bool bridgeDerivativesNeedPriming_ { true };
     bool bridgeDerivativesCrossRelease_ { false };
     // A re-pluck merged into a ringing string stepped the junction's wave
-    // variables on the next sample (FixedDerivative::processAcrossStep).
+    // variables on the next sample (FixedDerivative::ProcessAcrossStep).
     bool bridgeDerivativesCrossConfigure_ { false };
     bool prepared_ { false };
     bool suspended_ { false };

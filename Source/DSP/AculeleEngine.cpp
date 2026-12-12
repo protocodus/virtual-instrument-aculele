@@ -2040,48 +2040,6 @@ double tunedLoopDelay(double fundamental, double sampleRate,
     return delay;
 }
 
-bool solveThreeByThree(double matrix[3][3], const double rhs[3],
-                       double result[3]) noexcept
-{
-    double augmented[3][4] {};
-    for (int row = 0; row < 3; ++row)
-    {
-        for (int column = 0; column < 3; ++column)
-            augmented[row][column] = matrix[row][column];
-        augmented[row][3] = rhs[row];
-    }
-
-    for (int column = 0; column < 3; ++column)
-    {
-        int pivot = column;
-        for (int row = column + 1; row < 3; ++row)
-            if (math::Abs(augmented[row][column])
-                > math::Abs(augmented[pivot][column]))
-                pivot = row;
-        if (math::Abs(augmented[pivot][column]) < 1.0e-13)
-            return false;
-        if (pivot != column)
-            for (int item = column; item < 4; ++item)
-                std::swap(augmented[column][item], augmented[pivot][item]);
-        for (int row = column + 1; row < 3; ++row)
-        {
-            const double factor = augmented[row][column]
-                                / augmented[column][column];
-            for (int item = column; item < 4; ++item)
-                augmented[row][item] -= factor * augmented[column][item];
-        }
-    }
-
-    for (int row = 2; row >= 0; --row)
-    {
-        double value = augmented[row][3];
-        for (int column = row + 1; column < 3; ++column)
-            value -= augmented[row][column] * result[column];
-        result[row] = value / augmented[row][row];
-    }
-    return true;
-}
-
 // The single-section design: one section by three-point collocation, the
 // second left unused. It is the whole design on a flexible string, and on a
 // stiffer one the start the two-section fit is refitted from
@@ -2242,7 +2200,7 @@ DispersionCalibration collocateDispersion(
 
             const double rhs[] { -residuals[0], -residuals[1], -residuals[2] };
             double update[3] {};
-            if (!solveThreeByThree(jacobian, rhs, update))
+            if (!math::SolveLinearSystem(jacobian, rhs, update, 1.0e-13))
                 break;
 
             bool accepted = false;
@@ -2641,7 +2599,7 @@ void refineDispersionDesign(const DispersionPartials& partials,
                             + (row == column
                                 ? damping * normal[row][row] + 1.0e-15 : 0.0);
                 double step[3] {};
-                if (!solveThreeByThree(damped, gradient, step))
+                if (!math::SolveLinearSystem(damped, gradient, step, 1.0e-13))
                 {
                     damping *= 8.0;
                     continue;
@@ -4490,8 +4448,7 @@ void AculeleEngine::prepare(double sampleRate, int)
         voice.tailLoop.delay.prepareSize(active);
         voice.tailParallelLoop.delay.prepareSize(active);
         for (auto* travel : { &voice.contactTravel, &voice.tailContactTravel,
-                &voice.legatoContactTravel, &voice.tailLegatoContactTravel,
-                &voice.releaseNoiseTravel })
+                &voice.legatoContactTravel, &voice.tailLegatoContactTravel })
             travel->history.prepareSize(active);
         for (auto* arrivals : { &voice.repluckArrivals, &voice.tailRepluckArrivals })
             for (auto& plane : arrivals->wave) plane.prepareSize(2 * active);
@@ -12933,22 +12890,7 @@ void AculeleEngine::ContactTravel::reset(float directDelay,
     for (std::size_t i = 0; i < taps.size(); ++i)
     {
         auto& tap = taps[i];
-        tap = {};
-        const double delay = std::clamp(static_cast<double>(delays[i]),
-            0.0, static_cast<double>(history.size() - 3));
-        // The existing second-order Thiran convention is stable for its
-        // residual delay >=1.1. Very short causal paths need first order.
-        if (delay >= 1.1)
-        {
-            tap.whole = filters::Thiran2DelayAnchor(delay);
-            tap.order = 2;
-            filters::Thiran2Coefficients(delay - tap.whole, tap.a1, tap.a2);
-        }
-        else if (delay > 1.0e-8)
-        {
-            tap.order = 1;
-            tap.a1 = filters::Thiran1Coefficient(delay);
-        }
+        tap.Reset(delays[i], static_cast<int>(history.size()));
         historyLength = std::max(historyLength, tap.whole + tap.order + 1);
     }
 }
@@ -12972,15 +12914,7 @@ std::array<float, 2> AculeleEngine::ContactTravel::process(float source) noexcep
             return static_cast<double>(history[static_cast<std::size_t>(
                 wrapDelayIndex(writeIndex - lag))]);
         };
-        double value = at(tap.whole);
-        if (tap.order == 2)
-            value = tap.a2 * value + tap.a1 * at(tap.whole + 1)
-                + at(tap.whole + 2) - tap.a1 * tap.y1 - tap.a2 * tap.y2;
-        else if (tap.order == 1)
-            value = tap.a1 * value + at(1) - tap.a1 * tap.y1;
-        tap.y2 = tap.y1;
-        tap.y1 = value;
-        result[i] = static_cast<float>(value);
+        result[i] = tap.Process(at(tap.whole), at(tap.whole + 1), at(tap.whole + 2));
     }
     writeIndex = (writeIndex + 1) % maximumDelaySamples;
     if (historyRemaining > 0)
@@ -12999,55 +12933,6 @@ std::array<float, 2> AculeleEngine::ContactTravel::process(float source) noexcep
         if (silentState)
             active = false;
     }
-    return result;
-}
-
-bool AculeleEngine::ContactTravel::fractionalQuiet(double bound) const noexcept
-{
-    if (historyRemaining != 0)
-        return false;
-    for (const auto& tap : taps)
-        if (!(math::Abs(tap.y1) <= bound && math::Abs(tap.y2) <= bound))
-            return false;
-    return true;
-}
-
-std::array<float, 2> AculeleEngine::ContactTravel::processFractional(float source) noexcept
-{
-    if (source != 0.0f)
-    {
-        active = true;
-        historyRemaining = 3;
-    }
-    if (!active)
-        return {};
-    const auto at = [&] (int lag)
-    {
-        return static_cast<double>(history[static_cast<std::size_t>(
-            wrapDelayIndex(writeIndex - lag))]);
-    };
-    const double x1 = at(1), x2 = at(2);
-    history[static_cast<std::size_t>(writeIndex)] = source;
-    std::array<float, 2> result {};
-    for (std::size_t i = 0; i < taps.size(); ++i)
-    {
-        auto& tap = taps[i];
-        double value = source;
-        if (tap.order == 2)
-            value = tap.a2 * value + tap.a1 * x1 + x2
-                - tap.a1 * tap.y1 - tap.a2 * tap.y2;
-        else if (tap.order == 1)
-            value = tap.a1 * value + x1 - tap.a1 * tap.y1;
-        tap.y2 = tap.y1;
-        tap.y1 = value;
-        result[i] = static_cast<float>(value);
-    }
-    writeIndex = (writeIndex + 1) % maximumDelaySamples;
-    if (historyRemaining > 0)
-        --historyRemaining;
-    constexpr double silent = 0.25 * std::numeric_limits<float>::denorm_min();
-    if (fractionalQuiet(silent))
-        active = false;
     return result;
 }
 
@@ -13198,8 +13083,8 @@ void AculeleEngine::startReleaseNoise(Voice& voice, bool fretSide) noexcept
     // An earlier contact's emitted packets keep their old flight times.
     // Drain its small fractional-filter residue before adopting this new
     // contact; the already queued integer-delay packets are never reset.
-    voice.releaseNoiseTravel.reset(0.5f * position * period,
-                                   (1.0f - 0.5f * position) * period);
+    voice.releaseNoiseTravel.Reset(0.5f * position * period,
+                                   (1.0f - 0.5f * position) * period, activeDelaySamples());
 }
 
 void AculeleEngine::queueReleaseNoisePaths(Voice& voice,
@@ -13230,9 +13115,9 @@ int AculeleEngine::drainReleaseNoiseTravel(Voice& voice) noexcept
     int samples = 0;
     while (travel.active && samples < maximumDrain)
     {
-        const auto paths = travel.processFractional(0.0f);
+        const auto paths = travel.Process(0.0f);
         queueReleaseNoisePaths(voice, paths, samples++);
-        if (travel.fractionalQuiet(waveguideFloor))
+        if (travel.Quiet(waveguideFloor))
             travel.active = false;
     }
     return samples;
@@ -13676,7 +13561,7 @@ ACULELE_NOINLINE void AculeleEngine::addReleaseNoise(
         // Frozen Thiran and integer delay commute. Fractional filtering
         // here preserves the original response; whole flight times belong
         // to the queued packets, independent of later contact geometry.
-        queueReleaseNoisePaths(voice, voice.releaseNoiseTravel.processFractional(noise));
+        queueReleaseNoisePaths(voice, voice.releaseNoiseTravel.Process(noise));
     }
 }
 

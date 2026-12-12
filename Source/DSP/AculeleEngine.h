@@ -1134,18 +1134,8 @@ private:
     // Local-contact transport. Each tap is a fixed lossless
     // fractional delay; source samples enter once and the ordinary string
     // loop carries every subsequent round trip.
-    struct ContactTravel
-    {
-        using Tap = protocodus::dsp::filters::ThiranDelayTap;
-        std::array<Tap, 2> taps {};
-        int writeIndex { 0 };
-        int historyLength { 0 };
-        int historyRemaining { 0 };
-        bool active { false };
-        DelayHistory<maximumDelaySamples> history {};
-        void reset(float directDelay, float nutDelay) noexcept;
-        std::array<float, 2> process(float source) noexcept;
-    };
+    using ContactTravel = protocodus::dsp::filters::WaveguideTravel<
+        maximumDelaySamples, ACULELE_EXTENDED_SAMPLE_RATES != 0>;
 
     // Everything configureVoice's result depends on, reduced to what it is
     // computed from: the engine-wide state configureVoice reads (calibration,

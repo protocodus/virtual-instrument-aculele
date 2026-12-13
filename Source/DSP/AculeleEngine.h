@@ -24,6 +24,7 @@
 #include "ProtocodusDSP/Filters/WaveguideStorage.h"
 #include "ProtocodusDSP/Math/Complex.h"
 #include "ProtocodusDSP/Modal/BridgeMobility.h"
+#include "ProtocodusDSP/Modal/BridgeResponse.h"
 #include "ProtocodusDSP/Modal/ForceMomentBank.h"
 #include "ProtocodusDSP/Reverbs/AcousticCaptureRoom.h"
 
@@ -1674,44 +1675,15 @@ private:
     // measured bridge read at the normal port's lever arm, the parallel port
     // on the rocking (see saddleHeightRatio), and the transfer between them.
     // The last two are zero wherever rocking was not measured.
-    struct PortMobility
-    {
-        protocodus::dsp::math::Complex normal {};
-        protocodus::dsp::math::Complex transfer {};
-        protocodus::dsp::math::Complex parallel {};
-        bool valid { false };
-    };
+    using PortMobility = protocodus::dsp::modal::BridgePortMobility;
     [[nodiscard]] PortMobility bridgePortMobility(float frequency,
                                                   int stringIndex) const noexcept;
-    // bridgePortMobility's per-mode terms that do not depend on the string's
-    // frequency - each included mode's prewarped omega (a tanf), its damping
-    // and residues, and the plate floor's - for the bank, shape, host rate
-    // and calibration in the key. configureVoice asks for them four times per
-    // control update; they change only when one of those does.
-    struct BridgeMobilityTable
+    // Cache the frequency-independent terms for the configured bank.
+    // Aculele blends the secondary modes in float and projects in double.
+    struct BridgeMobilityTable : protocodus::dsp::modal::BridgeResponse<bridgeModeCount, float, double>
     {
-        struct Mode
-        {
-            float omega { 0.0f };
-            float damping { 0.0f };
-            float heave { 0.0f };
-            float cross { 0.0f };
-            float rock { 0.0f };
-        };
         std::array<std::uint32_t, 13> key {};
         bool valid { false };
-        int count { 0 };
-        // The first `ordered` modes are evaluated as ever; the steel blend's
-        // parallel parts after them (SteelBodyBlend.h) by a real-arithmetic
-        // form of the same section (bridgePortMobility).
-        int ordered { 0 };
-        float scale { 1.0f };
-        bool plate { false };
-        float plateOmega { 0.0f };
-        float plateDamping { 0.0f };
-        float plateWeight { 0.0f };
-        float plateRock { 0.0f };
-        std::array<Mode, bridgeModeCount> modes {};
     };
     const BridgeMobilityTable& bridgeMobilityTable() const noexcept;
     float bridgePhaseDelay(const PortMobility& port, float frequency,

@@ -12498,7 +12498,6 @@ void AculeleEngine::BodyBank::CaptureFilter::configure(double sampleRate,
     // mode and the dip at its mid-band peak (MicrophoneBalanceData.h), each
     // flat when its frequency is not known. Without the guitar contour, the
     // first sections are the ukulele's radiation tilt (radiationTiltShelfHz).
-    constexpr double doublePi = 3.141592653589793238462643383279502884;
     for (int index = 0; index < sections; ++index)
     {
         const auto slot = static_cast<std::size_t>(index);
@@ -12509,7 +12508,7 @@ void AculeleEngine::BodyBank::CaptureFilter::configure(double sampleRate,
         if ((following >= 0 && centreHz == 0.0f)
             || (following < 0 && !guitarCaptureContour && !tilt))
         {
-            coefficients[slot] = { 1.0, 0.0, 0.0, 0.0, 0.0 };
+            coefficients[slot] = filters::kFlatContour;
             continue;
         }
         const auto section = following == 0
@@ -12526,61 +12525,14 @@ void AculeleEngine::BodyBank::CaptureFilter::configure(double sampleRate,
                                               0.70710678f }
             : detail::balancedOriginalCaptureSection(
                   detail::captureVoicingSections[slot]);
-        const auto kind = section.kind;
-        // The authored observation contour can exceed Nyquist at supported
-        // low host rates. RBJ's sine then changes sign and produces unstable
-        // poles. Keep its frequency ordering and shelf endpoints with a
-        // bounded near-Nyquist approximation; every section is unchanged at
-        // 16 kHz and above. This is recording EQ, not a mechanical body pole.
-        const double frequency = std::min(static_cast<double>(section.frequencyHz),
-                                          0.45 * sampleRate);
-        const double gainDb = section.gainDb;
-        const double q = section.q;
-        const double amplitude = math::Exp10(gainDb / 40.0);
-        const double omega = 2.0 * doublePi * frequency / sampleRate;
-        double sine = 0.0, cosine = 1.0;
-        math::SinCos(omega, sine, cosine);
-        const double alpha = sine / (2.0 * q);
-        if (kind == detail::CaptureVoicingKind::Peak)
-        {
-            const double a0 = 1.0 + alpha / amplitude;
-            coefficients[slot] = {
-                (1.0 + alpha * amplitude) / a0,
-                -2.0 * cosine / a0,
-                (1.0 - alpha * amplitude) / a0,
-                -2.0 * cosine / a0,
-                (1.0 - alpha / amplitude) / a0
-            };
-        }
-        else
-        {
-            const bool low = kind == detail::CaptureVoicingKind::LowShelf;
-            const double direction = low ? 1.0 : -1.0;
-            const double slope = 2.0 * math::Sqrt(amplitude) * alpha;
-            const double sum = amplitude + 1.0;
-            const double difference = amplitude - 1.0;
-            const double a0 = sum + direction * difference * cosine + slope;
-            coefficients[slot] = {
-                amplitude * (sum - direction * difference * cosine + slope) / a0,
-                2.0 * amplitude * (direction * difference - sum * cosine) / a0,
-                amplitude * (sum - direction * difference * cosine - slope) / a0,
-                -2.0 * (direction * difference + sum * cosine) / a0,
-                (sum + direction * difference * cosine - slope) / a0
-            };
-        }
+        const auto shape = section.kind == detail::CaptureVoicingKind::Peak ? filters::Shape::Peak
+            : section.kind == detail::CaptureVoicingKind::LowShelf ? filters::Shape::LowShelf
+            : filters::Shape::HighShelf;
+        const double amplitude = math::Exp10(static_cast<double>(section.gainDb) / 40.0);
+        coefficients[slot] = filters::DesignContour(shape, section.frequencyHz, section.q,
+                                                     amplitude, sampleRate);
     }
-    // A section made flat while its state still holds a past response
-    // keeps rendering, as it always did, until a later configure.
-    activeCount = 0;
-    for (int index = 0; index < sections; ++index)
-    {
-        const auto slot = static_cast<std::size_t>(index);
-        const bool flat = coefficients[slot] == std::array<double, 5> { 1.0, 0.0, 0.0, 0.0, 0.0 }
-            && stateLeft[slot] == std::array<double, 2> {}
-            && stateRight[slot] == std::array<double, 2> {};
-        if (!flat)
-            active[static_cast<std::size_t>(activeCount++)] = static_cast<std::uint8_t>(index);
-    }
+    UpdateActiveSections();
 }
 
 void AculeleEngine::BodyBank::CaptureFilter::render(BodyOutput& output) noexcept
@@ -12588,36 +12540,9 @@ void AculeleEngine::BodyBank::CaptureFilter::render(BodyOutput& output) noexcept
     if (!enabled)
         return;
 #if defined(__clang__) || defined(__GNUC__)
-    using Double2 = math::Double2;
-    Double2 signal = Double2::Of(static_cast<double>(output.left),
-                                 static_cast<double>(output.right));
-    for (int index = 0; index < activeCount; ++index)
-    {
-        const auto slot = static_cast<std::size_t>(active[static_cast<std::size_t>(index)]);
-        const auto& c = coefficients[slot];
-        auto& sl = stateLeft[slot];
-        auto& sr = stateRight[slot];
-        filters::BiquadPair section;
-        section.b0 = Double2::Splat(c[0]);
-        section.b1 = Double2::Splat(c[1]);
-        section.b2 = Double2::Splat(c[2]);
-        section.a1 = Double2::Splat(c[3]);
-        section.a2 = Double2::Splat(c[4]);
-        section.z1 = Double2::Of(sl[0], sr[0]);
-        section.z2 = Double2::Of(sl[1], sr[1]);
-        const Double2 result = section.Process(signal);
-        const Double2 first = math::FlushTiny(section.z1, 1.0e-30);
-        const Double2 second = math::FlushTiny(section.z2, 1.0e-30);
-        sl[0] = first[0];
-        sr[0] = first[1];
-        sl[1] = second[0];
-        sr[1] = second[1];
-        signal = Double2::Of(static_cast<double>(static_cast<float>(result[0])),
-                             static_cast<double>(static_cast<float>(result[1])));
-    }
-    output.left = static_cast<float>(signal[0]) * gain;
-    output.right = static_cast<float>(signal[1]) * gain;
+    Process(output.left, output.right);
 #else
+    // Keep the scalar update order here. It adds the second delay last.
     const auto filter = [] (float input, const std::array<double, 5>& coefficient,
                            std::array<double, 2>& state)
     {
@@ -12635,9 +12560,9 @@ void AculeleEngine::BodyBank::CaptureFilter::render(BodyOutput& output) noexcept
         output.left = filter(output.left, coefficients[slot], stateLeft[slot]);
         output.right = filter(output.right, coefficients[slot], stateRight[slot]);
     }
+#endif
     output.left *= gain;
     output.right *= gain;
-#endif
 }
 
 AculeleEngine::BodyOutput AculeleEngine::BodyBank::render(float force, float moment) noexcept
@@ -12657,26 +12582,7 @@ AculeleEngine::BodyOutput AculeleEngine::BodyBank::render(float force, float mom
     output.right = signal.right;
     captureFilter.render(output);
     if (force == 0.0f && moment == 0.0f && output.left == 0.0f && output.right == 0.0f)
-    {
-        bool quiet = IsQuiet();
-        if (quiet && captureFilter.enabled)
-        {
-            for (int i = 0; i < captureFilter.activeCount; ++i)
-            {
-                const auto slot = static_cast<std::size_t>(
-                    captureFilter.active[static_cast<std::size_t>(i)]);
-                if (captureFilter.stateLeft[slot][0] != 0.0
-                    || captureFilter.stateLeft[slot][1] != 0.0
-                    || captureFilter.stateRight[slot][0] != 0.0
-                    || captureFilter.stateRight[slot][1] != 0.0)
-                {
-                    quiet = false;
-                    break;
-                }
-            }
-        }
-        silent = quiet;
-    }
+        silent = IsQuiet() && (!captureFilter.enabled || captureFilter.IsQuiet());
     // The mono microphone's sum is the right channel's: configureBody gives
     // them the same residues.
     output.upper = output.right;

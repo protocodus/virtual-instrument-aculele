@@ -17,6 +17,7 @@
 #include "ProtocodusDSP/Filters/AxialWave.h"
 #include "ProtocodusDSP/Filters/FixedDerivative.h"
 #include "ProtocodusDSP/Filters/SecondOrderAllpass.h"
+#include "ProtocodusDSP/Filters/StereoContour.h"
 #include "ProtocodusDSP/Filters/Thiran.h"
 #include "ProtocodusDSP/Filters/WaveguideContact.h"
 #include "ProtocodusDSP/Filters/WaveguideStorage.h"
@@ -1663,24 +1664,13 @@ private:
     struct BodyBank : protocodus::dsp::modal::ForceMomentBank<bodyModeCount,
         protocodus::dsp::modal::WideResidueOrder::Terms>
     {
-        struct CaptureFilter
+        // The fitted contour's six sections (without the guitar contour,
+        // the first three are the ukulele's radiation tilt), then the dip
+        // at the construction's air mode and the dip at its mid-band
+        // peak (MicrophoneBalanceData.h).
+        struct CaptureFilter : protocodus::dsp::filters::StereoContour<8>
         {
-            // The fitted contour's six sections (without the guitar contour,
-            // the first three are the ukulele's radiation tilt), then the dip
-            // at the construction's air mode and the dip at its mid-band
-            // peak (MicrophoneBalanceData.h).
-            static constexpr int sections = 8;
-            // Each section's normalized RBJ coefficients: b0, b1, b2, a1, a2.
-            // Double storage keeps the low-frequency sections accurate up to
-            // 384 kHz.
-            std::array<std::array<double, 5>, sections> coefficients {};
-            std::array<std::array<double, 2>, sections> stateLeft {}, stateRight {};
             bool enabled { false };
-            // The sections render runs, in order: a flat section ({1, 0, 0,
-            // 0, 0}, here five of the eight) passes its input through
-            // exactly once its state is at rest, so it is left out.
-            std::array<std::uint8_t, sections> active {};
-            int activeCount { 0 };
             float gain { 1.0f };
             // The construction's frequencies the last two sections are
             // centred on; 0 leaves that section flat.
@@ -1691,13 +1681,7 @@ private:
             // (radiationTiltShelfDb in AculeleEngine.cpp).
             void configure(double sampleRate, float airModeHz, float midPeakHz,
                            float tiltShelfDb) noexcept;
-            void reset() noexcept
-            {
-                for (auto& state : stateLeft)
-                    state.fill(0.0f);
-                for (auto& state : stateRight)
-                    state.fill(0.0f);
-            }
+            void reset() noexcept { Clear(); }
             void render(BodyOutput& output) noexcept;
         };
 

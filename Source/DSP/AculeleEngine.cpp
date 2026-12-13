@@ -33,7 +33,6 @@
 #include "ProtocodusDSP/Math/Complex.h"
 #include "ProtocodusDSP/Math/CpuFeatures.h"
 #include "ProtocodusDSP/Math/FastMath.h"
-#include "ProtocodusDSP/Math/LinearAlgebra.h"
 #include "ProtocodusDSP/Math/NoiseCurve.h"
 #include "ProtocodusDSP/Math/RandomBits.h"
 #include "ProtocodusDSP/Math/Simd.h"
@@ -1834,31 +1833,11 @@ double worstPartialCents(const DispersionPartials& partials,
 // the fit by less than a part in 1e10 - not to a tolerance: the answer is a
 // function of the arguments, not of how far the iteration happened to get.
 void refineDispersionDesign(const DispersionPartials& partials,
-                            double x[dispersionDesignValues],
+                            double (&x)[dispersionDesignValues],
                             double pull) noexcept
 {
     constexpr int capacity = DispersionPartials::capacity;
     const int count = partials.highest;
-    const double startDecay = x[1];
-    const double startPole = x[2];
-    const auto bound = [&partials] (double values[dispersionDesignValues])
-    {
-        values[0] = std::clamp(values[0], 3.0,
-            static_cast<double>(partials.maximumDelay - 3));
-        values[1] = std::clamp(values[1], 0.1, 40.0);
-        values[2] = std::clamp(values[2], 0.05, 20.0);
-    };
-    const auto cost = [&] (const double residuals[capacity],
-                           const double values[dispersionDesignValues])
-    {
-        double sum = 0.0;
-        for (int index = 0; index < count; ++index)
-            sum += residuals[index] * residuals[index];
-        const double decayOffset = pull * (values[1] - startDecay) / startDecay;
-        const double poleOffset = pull * (values[2] - startPole) / startPole;
-        return sum + decayOffset * decayOffset + poleOffset * poleOffset;
-    };
-    const double pullScale[3] { 0.0, pull / startDecay, pull / startPole };
     // Only the delay and the first section move, so the second section's
     // lag at each partial is the same in every evaluation: compute it once.
     // Most of a note-on's spike is these evaluations' arctangents.
@@ -1874,80 +1853,17 @@ void refineDispersionDesign(const DispersionPartials& partials,
             secondLag[index] += dispersionSectionLag(partials,
                 static_cast<std::size_t>(index), a1, a2);
     }
-    for (int round = 0; round < 4; ++round)
+    const auto evaluate = [&](const double* values, int anchor, double* errors,
+                              double (*jacobian)[3], filters::DispersionFitPass pass)
     {
-        const int anchor = filters::Thiran2DelayAnchor(x[0]);
-        double residuals[capacity] {};
-        double jacobian[capacity][3] {};
-        dispersionResiduals(partials, x, anchor, residuals, secondLag);
-        dispersionJacobian(partials, x, anchor, jacobian);
-        double current = cost(residuals, x);
-        double damping = 1.0e-4;
-        for (int iteration = 0; iteration < 60; ++iteration)
-        {
-            double normal[3][3] {};
-            double gradient[3] {};
-            for (int row = 0; row < 3; ++row)
-            {
-                for (int column = 0; column < 3; ++column)
-                    for (int index = 0; index < count; ++index)
-                        normal[row][column] += jacobian[index][row]
-                                             * jacobian[index][column];
-                for (int index = 0; index < count; ++index)
-                    gradient[row] -= jacobian[index][row] * residuals[index];
-                const double start = row == 1 ? startDecay : startPole;
-                normal[row][row] += pullScale[row] * pullScale[row];
-                if (row > 0)
-                    gradient[row] -= pullScale[row] * pullScale[row]
-                                   * (x[row] - start);
-            }
-            bool improved = false;
-            double improvement = 0.0;
-            for (int attempt = 0; attempt < 10 && !improved; ++attempt)
-            {
-                double damped[3][3] {};
-                for (int row = 0; row < 3; ++row)
-                    for (int column = 0; column < 3; ++column)
-                        damped[row][column] = normal[row][column]
-                            + (row == column
-                                ? damping * normal[row][row] + 1.0e-15 : 0.0);
-                double step[3] {};
-                if (!math::SolveLinearSystem(damped, gradient, step, 1.0e-13))
-                {
-                    damping *= 8.0;
-                    continue;
-                }
-                double candidate[dispersionDesignValues] {};
-                std::copy(x, x + dispersionDesignValues, candidate);
-                for (int item = 0; item < 3; ++item)
-                    candidate[item] += step[item];
-                bound(candidate);
-                double candidateResiduals[capacity] {};
-                dispersionResiduals(partials, candidate, anchor,
-                                    candidateResiduals, secondLag);
-                const double candidateCost = cost(candidateResiduals,
-                                                  candidate);
-                if (candidateCost < current)
-                {
-                    improvement = (current - candidateCost) / current;
-                    std::copy(candidate, candidate + dispersionDesignValues,
-                              x);
-                    std::copy(candidateResiduals, candidateResiduals + capacity,
-                              residuals);
-                    current = candidateCost;
-                    damping = std::max(damping * 0.2, 1.0e-12);
-                    improved = true;
-                }
-                else
-                    damping *= 8.0;
-            }
-            if (!improved || improvement < 1.0e-10)
-                break;
-            dispersionJacobian(partials, x, anchor, jacobian);
-        }
-        if (filters::Thiran2DelayAnchor(x[0]) == anchor)
-            break;
-    }
+        if (pass != filters::DispersionFitPass::Accepted)
+            dispersionResiduals(partials, values, anchor, errors, secondLag);
+        if (jacobian != nullptr)
+            dispersionJacobian(partials, values, anchor, jacobian);
+    };
+    filters::RefineThiranDispersion<3, capacity,
+        filters::DispersionPull::DivideLast>(
+        x, count, partials.omega0, partials.maximumDelay, pull, evaluate);
 }
 
 // Fit the passive allpass cascade to the stiff-string law

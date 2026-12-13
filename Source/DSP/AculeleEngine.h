@@ -13,6 +13,7 @@
 #include "OutputStage.h"
 #include "PerformanceRealism.h"
 #include "ProtocodusDSP/Circuits/PiezoPreamp.h"
+#include "ProtocodusDSP/Filters/AxialStretch.h"
 #include "ProtocodusDSP/Filters/AxialWave.h"
 #include "ProtocodusDSP/Filters/FixedDerivative.h"
 #include "ProtocodusDSP/Filters/SecondOrderAllpass.h"
@@ -1327,21 +1328,7 @@ private:
             // rewritten: the quiet-string gate (renderStringAxialForce).
             float drive { 0.0f };
             float drivePeak { 0.0f };
-            // Each loop's cells (renderStringAxialForce) for the period,
-            // round trip, stride and axial waves they were laid out at.
-            struct Cells
-            {
-                std::uint32_t periodBits { 0 }, roundTripBits { 0 };
-                int stride { 0 };
-                bool axialWaves { false };
-                float shear { 0.0f }, retarded { 0.0f };
-                float outgoingStep { 0.0f }, returningStep { 0.0f };
-                float width { 0.0f }, lastWidth { 0.0f };
-                float returningSpan { 0.0f };
-                float outgoingScale { 0.0f }, returningScale { 0.0f };
-                int count { 1 };
-            };
-            std::array<Cells, 2> cells {};
+            std::array<protocodus::dsp::filters::AxialStretch, 2> loopGeometry {};
             void lineRewritten() noexcept
             {
                 rereference = true;
@@ -2500,6 +2487,10 @@ private:
     // Whether any of the twelve sounds a BodyBank group of four modes.
     std::array<bool, BodyBank::groups> bodyGroupsHeard_ {};
     std::array<Voice, stringCount> voices_ {};
+    // Reuse interpolation offsets when the pitch holds. These are independent
+    // of the wave and can survive a string rewrite or a cleared voice.
+    using AxialCellTable = protocodus::dsp::filters::AxialCellTable<64>;
+    std::array<std::array<AxialCellTable, 2>, stringCount> axialCellTables_ {};
     // writePickRelease's two released waves at every sample of the loop.
     DelayHistory<maximumDelaySamples> pickReleaseDisplacement_ {};
     DelayHistory<maximumDelaySamples> pickReleaseVelocity_ {};

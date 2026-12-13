@@ -21,6 +21,7 @@
 #include "ProtocodusDSP/Filters/WaveguideContact.h"
 #include "ProtocodusDSP/Filters/WaveguideStorage.h"
 #include "ProtocodusDSP/Math/Complex.h"
+#include "ProtocodusDSP/Modal/ForceMomentBank.h"
 #include "ProtocodusDSP/Reverbs/AcousticCaptureRoom.h"
 
 #include <array>
@@ -1104,13 +1105,7 @@ private:
     // BodyBank holds the states and renders every mode (BodyBank::render).
     // The mono microphone's residues are the right channel's, so the upper
     // bout needs none of its own.
-    struct BodyMode
-    {
-        float poleReal {}, poleImaginary {};
-        float leftReal {}, leftImaginary {}, rightReal {}, rightImaginary {};
-        float leftMomentReal {}, leftMomentImaginary {};
-        float rightMomentReal {}, rightMomentImaginary {};
-    };
+    using BodyMode = protocodus::dsp::modal::ForceMomentMode;
 
     // Immutable construction coefficients, prepared for all saved Shape/Wood
     // values at setup. Sounding states belong exclusively to BodyBank.
@@ -1663,18 +1658,11 @@ private:
         float upper { 0.0f };
     };
 
-    // The body bank as renderBody runs it: each BodyMode field as its own
-    // array, so four modes advance as one vector operation where the
-    // compiler has vector extensions (the Rack toolchain emits no vectors of
-    // its own). bodyModes_ stays the configured record; load() copies its
-    // coefficients here. The states live here only.
-#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
-    friend struct BodyBankAvx2;
-#endif
-    struct BodyBank
+    // The calibrated microphone contour follows the shared resonators.
+    // Each fading bank keeps its own capture history.
+    struct BodyBank : protocodus::dsp::modal::ForceMomentBank<bodyModeCount,
+        protocodus::dsp::modal::WideResidueOrder::Terms>
     {
-        // A capture correction acts on the summed microphone pressure, not
-        // on the physical modes. Each fading bank keeps its own history.
         struct CaptureFilter
         {
             // The fitted contour's six sections (without the guitar contour,
@@ -1713,76 +1701,26 @@ private:
             void render(BodyOutput& output) noexcept;
         };
 
-        static constexpr int lanes = 4;
-        static constexpr int capacity = (bodyModeCount + lanes - 1) / lanes * lanes;
-        using Lanes = std::array<float, capacity>;
-        int count { 0 };
-        // The first `ordered` modes are a bank's own; the rest (the steel
-        // blend's parallel parts) start on a group of four.
-        int ordered { 0 };
-        // The ordered modes up to the last that sounds. A mode this rate
-        // cannot sound, at or above 0.46 fs, has no residues
-        // (buildBodyConfiguration) and adds exactly zero, so render skips
-        // it; count likewise stops after the last parallel part that sounds.
-        // Scaled down from a guitar, the soprano's bank puts 64 of 160 modes
-        // there at 48 kHz.
-        int soundingOrdered { 0 };
-        int soundingCount { 0 };
+        CaptureFilter captureFilter {};
         bool silent { true };
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
-        // Runtime SIMD tier for BodyBank::render: 1 baseline, 2 AVX2, 3 AVX2+FMA3.
-        // Probed once in AculeleEngine's constructor and prepare(), never on the audio thread.
+        // Probed in the constructor and prepare(), never on the audio thread.
         std::uint8_t simdTier { 1 };
 #endif
-        // Samples since the states' last flush (render).
-        static constexpr int flushPeriod = 16;
-        int flushPhase { 0 };
-        static constexpr int groups = capacity / lanes;
-        // How render takes a group of four modes. One none of whose modes
-        // has residues in this bank adds exactly zero to both sums, so
-        // render only advances its states (rests): a later Shape or Wood may
-        // sound them (sameBodyBank). One that no Shape and Wood sounds at
-        // this rate (unheard) never reaches the output, so render leaves its
-        // states at rest.
-        enum GroupKind : std::uint8_t { soundingGroup, restingGroup, unheardGroup };
-        std::array<GroupKind, groups> groupKind {};
-        // The group after each one's run of groups of one kind, so render
-        // tests the kind once a run, not once a group.
-        std::array<std::uint8_t, groups> runEnd {};
-        CaptureFilter captureFilter {};
-        Lanes real {}, imaginary {}, momentReal {}, momentImaginary {};
-        Lanes poleReal {}, poleImaginary {};
-        Lanes leftReal {}, leftImaginary {}, rightReal {}, rightImaginary {};
-        Lanes leftMomentReal {}, leftMomentImaginary {};
-        Lanes rightMomentReal {}, rightMomentImaginary {};
 
-        // Whether a mode has residues: one without adds exactly zero.
-        static bool heard(const BodyMode& mode) noexcept
-        {
-            return mode.leftReal != 0.0f || mode.leftImaginary != 0.0f
-                || mode.rightReal != 0.0f || mode.rightImaginary != 0.0f
-                || mode.leftMomentReal != 0.0f || mode.leftMomentImaginary != 0.0f
-                || mode.rightMomentReal != 0.0f || mode.rightMomentImaginary != 0.0f;
-        }
-        // The first modeCount modes' coefficients, their states kept. Slots
-        // past the bank are zero. heardGroups: whether any Shape and Wood
-        // sounds a group's modes at this rate (prepareBodyConfigurations).
         void load(const std::array<BodyMode, bodyModeCount>& modes,
                   int modeCount, int orderedCount,
-                  const std::array<bool, groups>& heardGroups) noexcept;
+                  const std::array<bool, groups>& heardGroups) noexcept
+        {
+            Load(modes, modeCount, orderedCount, heardGroups);
+        }
         void reset() noexcept
         {
-            real.fill(0.0f);
-            imaginary.fill(0.0f);
-            momentReal.fill(0.0f);
-            momentImaginary.fill(0.0f);
+            Clear();
             captureFilter.reset();
             silent = true;
-            flushPhase = 0;
         }
-        // Every mode's two-pole state advanced by the force and moment and
-        // summed into the left and right residues, and every flushPeriod
-        // samples a flush of tiny states.
+
         BodyOutput render(float force, float moment) noexcept;
     };
     static_assert(alignof(BodyBank) <= 8,

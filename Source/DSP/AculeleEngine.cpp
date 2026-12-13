@@ -2568,14 +2568,8 @@ void AculeleEngine::StringLoop::resetFilterStates() noexcept
     allpassY2 = 0.0;
     broadLossFilter.reset();
     lossFilter.reset();
-    bendingLossX1 = 0.0;
-    bendingLossX2 = 0.0;
-    bendingLossY1 = 0.0;
-    bendingLossY2 = 0.0;
-    constantLossX1 = 0.0;
-    constantLossX2 = 0.0;
-    constantLossY1 = 0.0;
-    constantLossY2 = 0.0;
+    bendingLossState.Reset();
+    constantLossState.Reset();
     dispersion.reset();
     secondDispersion.reset();
     thirdDispersion.reset();
@@ -3053,6 +3047,34 @@ ACULELE_FORCED_INLINE void AculeleEngine::StringLoop::advanceReleaseGain(
                                       appliedReleaseGain - releaseGainStep);
 }
 
+// Live propagation and warming must seed a newly enabled section with
+// the same incident wave. A held wave then passes without loss at any rate.
+ACULELE_FORCED_INLINE double AculeleEngine::StringLoop::applyIntrinsicLoss(double reflected) noexcept
+{
+    if (bendingLossActive)
+    {
+        if (bendingLossSeed)
+        {
+            bendingLossState.Reset(reflected);
+            bendingLossSeed = false;
+        }
+        reflected -= bendingLossState.Take(reflected, 1.0f - bendingLossGain,
+                                            -bendingLossA2, bendingLossA1, bendingLossA2);
+    }
+    if (constantLossActive)
+    {
+        if (constantLossSeed)
+        {
+            constantLossState.Reset(reflected);
+            constantLossSeed = false;
+        }
+        const double taken = constantLossState.Take(reflected, 1.0f - constantLossGain,
+            constantLossN2 - constantLossA2, constantLossA1, constantLossA2);
+        reflected -= taken;
+    }
+    return reflected;
+}
+
 ACULELE_FORCED_INLINE float AculeleEngine::StringLoop::advance(float delaySmoothing,
                                          float releaseGain) noexcept
 {
@@ -3111,56 +3133,7 @@ ACULELE_FORCED_INLINE float AculeleEngine::StringLoop::advance(float delaySmooth
     }
     const double low = lossFilter.process(reflected, lowpassCoefficient);
     reflected += static_cast<double>(highLossMix) * (low - reflected);
-    if (bendingLossActive)
-    {
-        if (bendingLossSeed)
-        {
-            // The section's rest state for the wave it meets: a held input,
-            // no difference, nothing taken from it.
-            bendingLossX1 = reflected;
-            bendingLossX2 = bendingLossY1 = bendingLossY2 = 0.0;
-            bendingLossSeed = false;
-        }
-        // g / A(z) as 1 - (1 - z^-1)(g0 - a2 z^-1) / A(z), g0 = 1 - g: the
-        // same section, whose gain at DC is exactly one whatever the float
-        // rounding of g = 1 + a1 + a2. At the highest host rates its poles
-        // close on z = 1 and g falls under 0.01, where rounding the sum alone
-        // put the direct form's gain at DC 4e-6 above one at 768 kHz.
-        const double difference = reflected - bendingLossX1;
-        const double taken = static_cast<double>(1.0f - bendingLossGain) * difference
-            - static_cast<double>(bendingLossA2) * bendingLossX2
-            - static_cast<double>(bendingLossA1) * bendingLossY1
-            - static_cast<double>(bendingLossA2) * bendingLossY2;
-        bendingLossX1 = reflected;
-        bendingLossX2 = difference;
-        bendingLossY2 = bendingLossY1;
-        bendingLossY1 = taken;
-        reflected -= taken;
-    }
-    if (constantLossActive)
-    {
-        if (constantLossSeed)
-        {
-            // The section's rest state for the wave it meets: a held input,
-            // no difference, nothing taken from it.
-            constantLossX1 = reflected;
-            constantLossX2 = constantLossY1 = constantLossY2 = 0.0;
-            constantLossSeed = false;
-        }
-        // H = 1 - (1 - z^-1)(g0 + g1 z^-1) / A(z) (constantLossSection): the
-        // part taken from the wave is driven by its first difference, so the
-        // section passes DC exactly whatever the coefficients' rounding.
-        const double difference = reflected - constantLossX1;
-        const double taken = static_cast<double>(1.0f - constantLossGain) * difference
-            + static_cast<double>(constantLossN2 - constantLossA2) * constantLossX2
-            - static_cast<double>(constantLossA1) * constantLossY1
-            - static_cast<double>(constantLossA2) * constantLossY2;
-        constantLossX1 = reflected;
-        constantLossX2 = difference;
-        constantLossY2 = constantLossY1;
-        constantLossY1 = taken;
-        reflected -= taken;
-    }
+    reflected = applyIntrinsicLoss(reflected);
     reflected = dispersion.process(reflected, dispersionA1, dispersionA2);
     advanceReleaseGain(releaseGain);
     return static_cast<float>(reflected * static_cast<double>(loopGain)
@@ -3245,59 +3218,21 @@ ACULELE_FORCED_INLINE void AculeleEngine::StringLoop::advancePair(
 
         if (normal.bendingLossActive)
         {
-            const Double2 bx1 = Double2::Of(normal.bendingLossX1, parallel.bendingLossX1);
-            const Double2 bx2 = Double2::Of(normal.bendingLossX2, parallel.bendingLossX2);
-            const Double2 by1 = Double2::Of(normal.bendingLossY1, parallel.bendingLossY1);
-            const Double2 by2 = Double2::Of(normal.bendingLossY2, parallel.bendingLossY2);
-            const Double2 bg0 = Double2::Of(static_cast<double>(1.0f - normal.bendingLossGain),
-                                            static_cast<double>(1.0f - parallel.bendingLossGain));
-            const Double2 ba1 = Double2::Of(static_cast<double>(normal.bendingLossA1),
-                                            static_cast<double>(parallel.bendingLossA1));
-            const Double2 ba2 = Double2::Of(static_cast<double>(normal.bendingLossA2),
-                                            static_cast<double>(parallel.bendingLossA2));
-            const Double2 difference = reflected - bx1;
-            Double2 taken = difference * bg0;
-            taken = math::MulSub(taken, bx2, ba2);
-            taken = math::MulSub(taken, by1, ba1);
-            taken = math::MulSub(taken, by2, ba2);
-            normal.bendingLossX1 = reflected[0];
-            parallel.bendingLossX1 = reflected[1];
-            normal.bendingLossX2 = difference[0];
-            parallel.bendingLossX2 = difference[1];
-            normal.bendingLossY2 = by1[0];
-            parallel.bendingLossY2 = by1[1];
-            normal.bendingLossY1 = taken[0];
-            parallel.bendingLossY1 = taken[1];
-            reflected -= taken;
+            const auto c0 = Double2::Of(1.0f - normal.bendingLossGain, 1.0f - parallel.bendingLossGain);
+            const auto a1 = Double2::Of(normal.bendingLossA1, parallel.bendingLossA1);
+            const auto a2 = Double2::Of(normal.bendingLossA2, parallel.bendingLossA2);
+            reflected -= filters::UnitDcState::TakePair(normal.bendingLossState, parallel.bendingLossState,
+                                                        reflected, c0, -a2, a1, a2);
         }
         if (normal.constantLossActive)
         {
-            const Double2 cx1 = Double2::Of(normal.constantLossX1, parallel.constantLossX1);
-            const Double2 cx2 = Double2::Of(normal.constantLossX2, parallel.constantLossX2);
-            const Double2 cy1 = Double2::Of(normal.constantLossY1, parallel.constantLossY1);
-            const Double2 cy2 = Double2::Of(normal.constantLossY2, parallel.constantLossY2);
-            const Double2 cg0 = Double2::Of(static_cast<double>(1.0f - normal.constantLossGain),
-                                            static_cast<double>(1.0f - parallel.constantLossGain));
-            const Double2 ca1 = Double2::Of(static_cast<double>(normal.constantLossA1),
-                                            static_cast<double>(parallel.constantLossA1));
-            const Double2 ca2 = Double2::Of(static_cast<double>(normal.constantLossA2),
-                                            static_cast<double>(parallel.constantLossA2));
-            const Double2 cn2 = Double2::Of(static_cast<double>(normal.constantLossN2),
-                                            static_cast<double>(parallel.constantLossN2));
-            const Double2 difference = reflected - cx1;
-            Double2 taken = difference * cg0;
-            taken = math::MulAdd(taken, cx2, cn2 - ca2);
-            taken = math::MulSub(taken, cy1, ca1);
-            taken = math::MulSub(taken, cy2, ca2);
-            normal.constantLossX1 = reflected[0];
-            parallel.constantLossX1 = reflected[1];
-            normal.constantLossX2 = difference[0];
-            parallel.constantLossX2 = difference[1];
-            normal.constantLossY2 = cy1[0];
-            parallel.constantLossY2 = cy1[1];
-            normal.constantLossY1 = taken[0];
-            parallel.constantLossY1 = taken[1];
-            reflected -= taken;
+            const auto c0 = Double2::Of(1.0f - normal.constantLossGain, 1.0f - parallel.constantLossGain);
+            const auto a1 = Double2::Of(normal.constantLossA1, parallel.constantLossA1);
+            const auto a2 = Double2::Of(normal.constantLossA2, parallel.constantLossA2);
+            const auto n2 = Double2::Of(normal.constantLossN2, parallel.constantLossN2);
+            const auto c1 = n2 - a2;
+            reflected -= filters::UnitDcState::TakePair(normal.constantLossState, parallel.constantLossState,
+                                                        reflected, c0, c1, a1, a2);
         }
         reflected = allpass(
             normal.dispersion, parallel.dispersion, reflected,
@@ -3354,44 +3289,7 @@ void AculeleEngine::StringLoop::warmSections(const float* reads,
         // A section the configuration just switched on would seed itself
         // on the first advance() and discard what is warmed here, so it
         // seeds now, as advance() does, from the first wave it meets.
-        if (bendingLossActive)
-        {
-            if (bendingLossSeed)
-            {
-                bendingLossX1 = reflected;
-                bendingLossX2 = bendingLossY1 = bendingLossY2 = 0.0;
-                bendingLossSeed = false;
-            }
-            const double difference = reflected - bendingLossX1;
-            const double taken = static_cast<double>(1.0f - bendingLossGain) * difference
-                - static_cast<double>(bendingLossA2) * bendingLossX2
-                - static_cast<double>(bendingLossA1) * bendingLossY1
-                - static_cast<double>(bendingLossA2) * bendingLossY2;
-            bendingLossX1 = reflected;
-            bendingLossX2 = difference;
-            bendingLossY2 = bendingLossY1;
-            bendingLossY1 = taken;
-            reflected -= taken;
-        }
-        if (constantLossActive)
-        {
-            if (constantLossSeed)
-            {
-                constantLossX1 = reflected;
-                constantLossX2 = constantLossY1 = constantLossY2 = 0.0;
-                constantLossSeed = false;
-            }
-            const double difference = reflected - constantLossX1;
-            const double taken = static_cast<double>(1.0f - constantLossGain) * difference
-                + static_cast<double>(constantLossN2 - constantLossA2) * constantLossX2
-                - static_cast<double>(constantLossA1) * constantLossY1
-                - static_cast<double>(constantLossA2) * constantLossY2;
-            constantLossX1 = reflected;
-            constantLossX2 = difference;
-            constantLossY2 = constantLossY1;
-            constantLossY1 = taken;
-            reflected -= taken;
-        }
+        reflected = applyIntrinsicLoss(reflected);
         dispersion.process(reflected, dispersionA1, dispersionA2);
     }
     if (count >= 2)
@@ -3412,14 +3310,15 @@ void AculeleEngine::StringLoop::addSectionStates(const StringLoop& other,
     add(broadLossFilter.previousInput, other.broadLossFilter.previousInput);
     add(lossFilter.state, other.lossFilter.state);
     add(lossFilter.previousInput, other.lossFilter.previousInput);
-    add(bendingLossX1, other.bendingLossX1);
-    add(bendingLossX2, other.bendingLossX2);
-    add(bendingLossY1, other.bendingLossY1);
-    add(bendingLossY2, other.bendingLossY2);
-    add(constantLossX1, other.constantLossX1);
-    add(constantLossX2, other.constantLossX2);
-    add(constantLossY1, other.constantLossY1);
-    add(constantLossY2, other.constantLossY2);
+    const auto addLoss = [&add] (filters::UnitDcState& to, const filters::UnitDcState& from)
+    {
+        add(to.previousInput, from.previousInput);
+        add(to.previousDifference, from.previousDifference);
+        add(to.u1, from.u1);
+        add(to.u2, from.u2);
+    };
+    addLoss(bendingLossState, other.bendingLossState);
+    addLoss(constantLossState, other.constantLossState);
     for (auto [to, from] : { std::pair<SecondOrderAllpass*, const SecondOrderAllpass*> {
              &dispersion, &other.dispersion },
              { &secondDispersion, &other.secondDispersion },
@@ -4235,14 +4134,13 @@ void AculeleEngine::scaleStoredWaves(Voice& voice, float gain) noexcept
     {
         for (auto& sample : loop.delay)
             sample *= gain;
-        loop.bendingLossX1 *= g;
-        loop.bendingLossX2 *= g;
-        loop.bendingLossY1 *= g;
-        loop.bendingLossY2 *= g;
-        loop.constantLossX1 *= g;
-        loop.constantLossX2 *= g;
-        loop.constantLossY1 *= g;
-        loop.constantLossY2 *= g;
+        for (auto* loss : { &loop.bendingLossState, &loop.constantLossState })
+        {
+            loss->previousInput *= g;
+            loss->previousDifference *= g;
+            loss->u1 *= g;
+            loss->u2 *= g;
+        }
         loop.allpassY1 *= g;
         loop.allpassY2 *= g;
         for (auto* filter : { &loop.broadLossFilter, &loop.lossFilter })

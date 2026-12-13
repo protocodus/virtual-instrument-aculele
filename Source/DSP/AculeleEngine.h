@@ -18,6 +18,7 @@
 #include "ProtocodusDSP/Filters/FixedDerivative.h"
 #include "ProtocodusDSP/Filters/SecondOrderAllpass.h"
 #include "ProtocodusDSP/Filters/StereoContour.h"
+#include "ProtocodusDSP/Filters/StringLoss.h"
 #include "ProtocodusDSP/Filters/Thiran.h"
 #include "ProtocodusDSP/Filters/WaveguideContact.h"
 #include "ProtocodusDSP/Filters/WaveguideStorage.h"
@@ -866,10 +867,7 @@ private:
         float bendingLossGain { 1.0f };
         float bendingLossA1 { 0.0f };
         float bendingLossA2 { 0.0f };
-        double bendingLossX1 { 0.0 };
-        double bendingLossX2 { 0.0 };
-        double bendingLossY1 { 0.0 };
-        double bendingLossY2 { 0.0 };
+        protocodus::dsp::filters::UnitDcState bendingLossState {};
         // Its viscous-air loss (constantLossSection in AculeleEngine.cpp), in cascade:
         // (g + n1 z^-1 + n2 z^-2) / (1 + a1 z^-1 + a2 z^-2), unit gain at
         // DC, run in the same exact form. Inactive leaves the loop exactly as
@@ -881,10 +879,7 @@ private:
         float constantLossA2 { 0.0f };
         float constantLossN1 { 0.0f };
         float constantLossN2 { 0.0f };
-        double constantLossX1 { 0.0 };
-        double constantLossX2 { 0.0 };
-        double constantLossY1 { 0.0 };
-        double constantLossY2 { 0.0 };
+        protocodus::dsp::filters::UnitDcState constantLossState {};
         // A discrete refret/retune changes intrinsic sections over the same
         // one-roundtrip physical transition as its feedback loss. Histories
         // stay intact; target revisions retain a finite completion deadline.
@@ -986,6 +981,7 @@ private:
         ACULELE_ALWAYS_INLINE double advanceDelayAndRead(
             float delaySmoothing) noexcept;
         ACULELE_ALWAYS_INLINE void advanceReleaseGain(float releaseGain) noexcept;
+        ACULELE_ALWAYS_INLINE double applyIntrinsicLoss(double reflected) noexcept;
         ACULELE_ALWAYS_INLINE float advance(float delaySmoothing,
                                             float releaseGain) noexcept;
         static ACULELE_ALWAYS_INLINE void advancePair(

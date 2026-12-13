@@ -1616,10 +1616,6 @@ private:
         return midiFrequency(midiNote) * masterTuneRatio_;
     }
     static float clamp(float value, float low, float high) noexcept;
-    static float phaseDelayForOnePoleMix(float coefficient, float mix,
-                                         float omega) noexcept;
-    static float magnitudeForOnePoleMix(float coefficient, float mix,
-                                        float omega) noexcept;
     static float registeredPluckAperture(float apertureSamples,
                                          float apertureScale,
                                          float referenceDelay,

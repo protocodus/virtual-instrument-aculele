@@ -1520,6 +1520,8 @@ struct DispersionCalibration
 };
 
 using LoopLoss = filters::StringLoopLoss;
+// Retain the double period exponent and round each gain before mixing.
+using HandLoss = filters::StringDamping<double, float>;
 
 // A string's own bending loss (filters::DesignBendingLoss). Only the bending
 // part of a string's restoring force is elastic in a lossy way worth
@@ -2373,48 +2375,6 @@ AculeleEngine::openNotes(Tuning tuning) noexcept
 float AculeleEngine::midiFrequency(int midiNote) noexcept
 {
     return 440.0f * math::Exp2((static_cast<float>(midiNote) - 69.0f) / 12.0f);
-}
-
-float AculeleEngine::phaseDelayForOnePoleMix(float coefficient, float mix,
-                                             float omega) noexcept
-{
-    if (!(omega > 1.0e-7f))
-        return mix * coefficient / std::max(1.0f - coefficient, 1.0e-5f);
-
-    // H = (1-m) + m(1-c)/(1-c z^-1), evaluated directly so the
-    // fractional-delay target includes the loss filter's actual phase.
-    float sine = 0.0f;
-    float cosine = 1.0f;
-    math::SinCos(omega, sine, cosine);
-    const float denominatorReal = 1.0f - coefficient * cosine;
-    const float denominatorImag = coefficient * sine;
-    const float denominatorNorm = denominatorReal * denominatorReal
-                                + denominatorImag * denominatorImag;
-    const float lowReal = (1.0f - coefficient) * denominatorReal
-                        / denominatorNorm;
-    const float lowImag = -(1.0f - coefficient) * denominatorImag
-                        / denominatorNorm;
-    const float real = (1.0f - mix) + mix * lowReal;
-    const float imaginary = mix * lowImag;
-    return -math::Atan2(imaginary, real) / omega;
-}
-
-float AculeleEngine::magnitudeForOnePoleMix(float coefficient, float mix,
-                                            float omega) noexcept
-{
-    float sine = 0.0f;
-    float cosine = 1.0f;
-    math::SinCos(omega, sine, cosine);
-    const float denominatorReal = 1.0f - coefficient * cosine;
-    const float denominatorImag = coefficient * sine;
-    const float denominatorNorm = denominatorReal * denominatorReal
-                                + denominatorImag * denominatorImag;
-    const float lowReal = (1.0f - coefficient) * denominatorReal
-                        / denominatorNorm;
-    const float lowImag = -(1.0f - coefficient) * denominatorImag
-                        / denominatorNorm;
-    return static_cast<float>(math::Hypot((1.0f - mix) + mix * lowReal,
-                                          mix * lowImag));
 }
 
 float AculeleEngine::registeredPluckAperture(
@@ -5118,12 +5078,11 @@ AculeleEngine::restingStringModels() noexcept
             3.0f, static_cast<float>(activeDelaySamples() - 3));
         model.impedance = stringImpedance(parameters_, string, notes[index]) * masterTuneRatio_;
         const float fundamentalT60 = loss.fundamentalT60;
-        const float desiredGain = static_cast<float>(math::Pow(0.001, 1.0 / std::max(fundamentalT60 * frequency, 1.0f)));
-        const float lossOmega = static_cast<float>(LoopLoss::ReferenceOmega(omega, sampleRate_));
-        const float filterGain = magnitudeForOnePoleMix(highCoefficient, model.highMix, lossOmega)
-            * static_cast<float>(LoopLoss::BendingMagnitude(model.bendingGain, model.bendingA1, model.bendingA2, omega)
-                * LoopLoss::ConstantMagnitude(model.constantGain, model.constantA1, model.constantA2,
-                    model.constantN2, omega));
+        const float desiredGain = HandLoss::PeriodGain(fundamentalT60, frequency);
+        const float filterGain = LoopLoss::Magnitude<float>(omega, sampleRate_,
+            {}, { highCoefficient, model.highMix },
+            { model.bendingGain, model.bendingA1, model.bendingA2 },
+            { model.constantGain, model.constantA1, model.constantA2, model.constantN2 });
         model.loopGain = clamp(desiredGain / std::max(filterGain, 0.50f), 0.70f, 0.999995f);
     }
     restingStringNotes_ = notes;
@@ -5567,22 +5526,9 @@ void AculeleEngine::configureVoice(Voice& voice, int stringIndex,
     // string set; they are not refitted here, since the reference corpus holds
     // no muted notes. Pressure scales the rate, so zero is an exact no-op
     // rather than a four-second floor.
-    const float handRate = palmMute_ > 0.0f
-        ? palmMute_ / math::Exp(math::Log(4.0f)
-            + palmMute_ * (math::Log(0.080f) - math::Log(4.0f)))
-        : 0.0f;
-    // A soft contact damps the top faster than the fundamental. Adding exactly
-    // the extra per-round-trip loss that a 0.62 high-to-fundamental T60 ratio
-    // implies keeps the shelf's shape and leaves it untouched at zero pressure.
-    // handRate is a 1/T60 rate, so a round trip of 1/f decays by 0.001^(R/f).
-    // Use the current loop pitch, including slides, tension bends and attack
-    // settling. Using the original MIDI pitch applies this loss too often
-    // on a raised note, changing the hand's time scale with the wheel.
-    const float mutedHighLoss = handRate > 0.0f
-        ? clamp(1.0f - (1.0f - highLoss) * static_cast<float>(math::Pow(0.001,
-              (1.0f / 0.62f - 1.0f) * handRate
-              / std::max(frequency, 1.0f))), 0.0f, 0.95f)
-        : highLoss;
+    const HandLoss hand(palmMute_);
+    // Re-evaluate the shelf at the moving fundamental during slides and bends.
+    const float mutedHighLoss = hand.HighMix(highLoss, frequency);
 
     // The broad one-pole shelf that stood in for the strings' frequency-
     // proportional loss - an authored 72 x 1.65e-4 (1 + 1.35 age) x
@@ -5727,8 +5673,7 @@ void AculeleEngine::configureVoice(Voice& voice, int stringIndex,
     if (fretStop > 0.0f)
         fundamentalT60 = 1.0f / (1.0f / fundamentalT60
             + fretStop * fretStopLossDb / 60.0f * frequency);
-    if (handRate > 0.0f)
-        fundamentalT60 = 1.0f / (1.0f / fundamentalT60 + handRate);
+    fundamentalT60 = hand.DecayTime(fundamentalT60);
     const float rawDelay = static_cast<float>(tunedLoopDelay(
         frequency, sampleRate_, broadLossCoefficient, broadLoss,
         lowpassCoefficient, mutedHighLoss, dispersion,
@@ -5797,25 +5742,19 @@ void AculeleEngine::configureVoice(Voice& voice, int stringIndex,
     const auto bridgePort = bridgePortMobility(frequency, stringIndex);
     const float measuredBridgeDelay = bridgePhaseDelay(bridgePort, frequency,
                                                        stringIndex);
-    const float desiredPeriodGain = static_cast<float>(math::Pow(0.001,
-        1.0 / std::max(fundamentalT60 * frequency, 1.0f)));
+    const float desiredPeriodGain = HandLoss::PeriodGain(fundamentalT60, frequency);
     const float unbentImpedance = stringImpedance(parameters_, stringIndex, voice.openMidi) * masterTuneRatio_;
-    const float nominalPeriodGain = static_cast<float>(math::Pow(0.001,
-        1.0 / std::max(fundamentalT60 * lossDesignFrequency, 1.0f)));
+    const float nominalPeriodGain = HandLoss::PeriodGain(fundamentalT60, lossDesignFrequency);
     const float coupledDetune = coupledPolarisationDetune(
         voice, stringIndex, unbentImpedance, unbentImpedance
             * math::Sqrt((bentTension / tension) / (1.0f
                 + (bentTension - tension) / std::max(axialRigidity, 1.0f))),
         lossDesignFrequency, nominalPeriodGain,
         nominalPeriodGain);
-    const float lossOmega = static_cast<float>(LoopLoss::ReferenceOmega(omega, sampleRate_));
-    const float filterGain = magnitudeForOnePoleMix(
-        broadLossCoefficient, broadLoss, lossOmega)
-        * magnitudeForOnePoleMix(lowpassCoefficient, mutedHighLoss, lossOmega)
-        * static_cast<float>(LoopLoss::BendingMagnitude(voice.bendingLossGain,
-            voice.bendingLossA1, voice.bendingLossA2, omega)
-            * LoopLoss::ConstantMagnitude(voice.constantLossGain, voice.constantLossA1,
-                voice.constantLossA2, voice.constantLossN2, omega));
+    const float filterGain = LoopLoss::Magnitude<float>(omega, sampleRate_,
+        { broadLossCoefficient, broadLoss }, { lowpassCoefficient, mutedHighLoss },
+        { voice.bendingLossGain, voice.bendingLossA1, voice.bendingLossA2 },
+        { voice.constantLossGain, voice.constantLossA1, voice.constantLossA2, voice.constantLossN2 });
     const float loopGain = desiredPeriodGain / std::max(filterGain, 0.50f);
     for (int polarisation = 0; polarisation < 2; ++polarisation)
     {
@@ -6032,7 +5971,7 @@ float AculeleEngine::loopFundamental(const Voice& voice) const noexcept
 // The loss per trip round a loop at this fundamental that gives this T60.
 float AculeleEngine::handDamping(float t60Seconds, float fundamental) noexcept
 {
-    return static_cast<float>(math::Pow(0.001, 1.0 / std::max(t60Seconds * fundamental, 1.0f)));
+    return HandLoss::PeriodGain(t60Seconds, fundamental);
 }
 
 void AculeleEngine::updateAttackPitch(Voice& voice, int stringIndex) noexcept
@@ -7472,35 +7411,21 @@ void AculeleEngine::updateTailHandLoss(Voice& voice) noexcept
     // its driven bridge response still passes through these live shelves.
     // Redesigning the old delay, dispersion or intrinsic filters here would
     // make its old note follow the newly fretted one.
-    const float handRate = palmMute_ > 0.0f
-        ? palmMute_ / math::Exp(math::Log(4.0f)
-            + palmMute_ * (math::Log(0.080f) - math::Log(4.0f)))
-        : 0.0f;
-    const float highLoss = voice.tailHandIntrinsicHighLoss;
-    const float mutedHighLoss = handRate > 0.0f
-        ? clamp(1.0f - (1.0f - highLoss) * static_cast<float>(math::Pow(0.001,
-              (1.0f / 0.62f - 1.0f) * handRate
-              / std::max(voice.tailHandFrequency, 1.0f))), 0.0f, 0.95f)
-        : highLoss;
-    float fundamentalT60 = voice.tailHandIntrinsicT60;
-    if (handRate > 0.0f)
-        fundamentalT60 = 1.0f / (1.0f / fundamentalT60 + handRate);
+    const HandLoss hand(palmMute_);
     const float frequency = voice.tailHandFrequency;
+    const float mutedHighLoss = hand.HighMix(voice.tailHandIntrinsicHighLoss, frequency);
+    const float fundamentalT60 = hand.DecayTime(voice.tailHandIntrinsicT60);
     const float omega = twoPi * frequency * inverseSampleRate_;
-    const float lossOmega = static_cast<float>(LoopLoss::ReferenceOmega(omega, sampleRate_));
     const auto& loop = voice.tailLoop;
-    const float filterGain = magnitudeForOnePoleMix(
-        loop.broadLossCoefficient, loop.broadLossMix, lossOmega)
-        * magnitudeForOnePoleMix(loop.lowpassCoefficient, mutedHighLoss, lossOmega)
-        * static_cast<float>(LoopLoss::BendingMagnitude(loop.bendingLossGain,
-            loop.bendingLossA1, loop.bendingLossA2, omega)
-            * LoopLoss::ConstantMagnitude(loop.constantLossGain, loop.constantLossA1,
-                loop.constantLossA2, loop.constantLossN2, omega));
-    const float loopGain = static_cast<float>(math::Pow(0.001,
-        1.0 / std::max(fundamentalT60 * frequency, 1.0f)))
-        / std::max(filterGain, 0.50f);
-    voice.tailLoop.setLoopGain(clamp(loopGain, 0.70f, 0.999995f));
-    voice.tailParallelLoop.setLoopGain(clamp(loopGain, 0.70f, 0.999995f));
+    const float filterGain = LoopLoss::Magnitude<float>(omega, sampleRate_,
+        { loop.broadLossCoefficient, loop.broadLossMix }, { loop.lowpassCoefficient, mutedHighLoss },
+        { loop.bendingLossGain, loop.bendingLossA1, loop.bendingLossA2 },
+        { loop.constantLossGain, loop.constantLossA1, loop.constantLossA2, loop.constantLossN2 });
+    const float loopGain = static_cast<float>(HandLoss::PeriodGain(fundamentalT60, frequency)
+                                              / std::max(filterGain, 0.50f));
+    const float gain = clamp(loopGain, 0.70f, 0.999995f);
+    voice.tailLoop.setLoopGain(gain);
+    voice.tailParallelLoop.setLoopGain(gain);
     voice.tailLoop.highLossMix = mutedHighLoss;
     voice.tailParallelLoop.highLossMix = mutedHighLoss;
 }

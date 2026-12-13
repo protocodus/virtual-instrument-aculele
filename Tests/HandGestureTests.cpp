@@ -163,6 +163,37 @@ void stopsAllStrings()
           "a new note can be played and sustain after the mute");
 }
 
+void connectedFingers()
+{
+    auto engine = std::make_unique<AculeleEngine>();
+    engine->prepare(rate, 127);
+    engine->setStringPerChannelMode(true);
+    constexpr int channel = 2;  // C string
+    engine->noteOn(62, 0.8f, channel);
+    const auto advance = [&] {
+        std::array<float, 127> left {}, right {};
+        double energy = 0.0;
+        for (int block = 0; block < 16; ++block)
+        {
+            engine->process(left.data(), right.data(), 127);
+            for (std::size_t i = 0; i < left.size(); ++i)
+                energy += left[i] * left[i] + right[i] * right[i];
+        }
+        check(std::isfinite(energy) && energy > 0.0, "connected note sounds on both sides of the refret");
+    };
+    advance();
+    int from = 62;
+    for (int to : { 65, 62, 64 })
+    {
+        check(engine->transitionNote(from, to, 0.7f, channel), "the previous finger has finished its travel");
+        check(engine->heldString(to, channel) == channel - 1 && engine->heldString(from, channel) < 0,
+              "a hammer-on or pull-off transfers the held key on the same string");
+        check(!engine->transitionNote(to, from, 0.7f, channel), "a second contact cannot interrupt the pulse");
+        advance();
+        from = to;
+    }
+}
+
 void scheduledNotes()
 {
     auto player = prepare(aculele::PickingTechnique::Strum);
@@ -195,6 +226,7 @@ int main()
 {
     oneShots();
     stopsAllStrings();
+    connectedFingers();
     scheduledNotes();
     return failures == 0 ? 0 : 1;
 }

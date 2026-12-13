@@ -1557,6 +1557,18 @@ private:
         ContactTravel tailLegatoContactTravel {};
         RepluckArrivals repluckArrivals {};
         RepluckArrivals tailRepluckArrivals {};
+
+        auto legatoPulse() noexcept
+        {
+            return protocodus::dsp::filters::LegatoPulse(
+                legatoContactPulse, legatoContactAge, legatoContactSamples);
+        }
+
+        auto tailLegatoPulse() noexcept
+        {
+            return protocodus::dsp::filters::LegatoPulse(
+                tailLegatoContactPulse, tailLegatoContactAge, tailLegatoContactSamples);
+        }
     };
 
     struct BodyOutput

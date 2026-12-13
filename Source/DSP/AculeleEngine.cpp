@@ -12031,13 +12031,7 @@ void AculeleEngine::updatePiezoSaddle(float impedance) noexcept
     const float mix = std::clamp(position - index, 0.0f, 1.0f);
     const auto& first = piezoSaddleBank_[static_cast<std::size_t>(index)];
     const auto& second = piezoSaddleBank_[static_cast<std::size_t>(index + 1)];
-    for (int tap = 0; tap < piezoSaddleTaps; ++tap)
-    {
-        const auto i = static_cast<std::size_t>(tap);
-        piezoSaddle_.b[i] = first.b[i] + mix * (second.b[i] - first.b[i]);
-    }
-    piezoSaddle_.a1 = first.a1 + mix * (second.a1 - first.a1);
-    piezoSaddle_.a2 = first.a2 + mix * (second.a2 - first.a2);
+    piezoSaddle_.Interpolate(first, second, mix);
     // Both Schur stability (1 +/- a1 + a2 > 0, 1 - a2 > 0) and unit DC
     // transmission are convex/linear constraints on these coefficients.
     // Keep DF-I histories intact. Z already follows the same physical port
@@ -12061,117 +12055,10 @@ AculeleEngine::PiezoSaddleFilter
 AculeleEngine::designPiezoSaddle(double sampleRate, double impedance) noexcept
 {
     using D = PiezoDesign;
-    const double omega0 = 2.0 * piDouble * D::elementHz;
-    const double stiffness = D::saddleMass * omega0 * omega0;
-    const double loss = D::elementLoss * stiffness / omega0;
-    const double g = D::bridgeConductance;
-    // H(s) = (n2 s^2 + n1 s + n0) / (d2 s^2 + d1 s + d0)
-    const double n2 = loss * g * D::saddleMass;
-    const double n1 = loss * (1.0 + g * impedance) + stiffness * g * D::saddleMass;
-    const double n0 = stiffness * (1.0 + g * impedance);
-    const double d2 = n2 + D::saddleMass;
-    const double d1 = n1 + impedance;
-    const double d0 = n0;
-    const double period = 1.0 / sampleRate;
-    double a1 = 0.0, a2 = 0.0;
-    if (sampleRate >= 16000.0)
-    {
-        const double radius = math::Exp(-0.5 * d1 / d2 * period);
-        const double damped = 0.5 * math::Sqrt(std::max(0.0, 4.0 * d2 * d0 - d1 * d1)) / d2;
-        a1 = -2.0 * radius * math::Cos(damped * period);
-        a2 = radius * radius;
-    }
-    const bool shortFit = sampleRate < 16000.0 || sampleRate >= 88200.0;
-    const int taps = shortFit ? (sampleRate < 16000.0 ? 4 : 5) : piezoSaddleTaps;
-    const int targetDelay = shortFit ? 0 : piezoSaddleLatency;
-    const int offset = shortFit ? piezoSaddleLatency : 0;
-    const double dc = 1.0 + a1 + a2;
-    const double bottom = 20.0;
-    const double top = std::min(20000.0, 0.45 * sampleRate);
-    const double logSpan = math::Log(top / bottom);
-    const auto tryFit = [&] (int fitTaps, int fitTargetDelay, int fitOffset,
-                             PiezoSaddleFilter& out) -> bool
-    {
-        const int freeTaps = fitTaps - 1;
-        constexpr int maximumFree = piezoSaddleTaps - 1;
-        math::GivensQrSolver<maximumFree> solver;
-        if (!solver.Reset(static_cast<std::size_t>(freeTaps)))
-            return false;
-        constexpr int points = 256;
-        for (int point = 0; point < points; ++point)
-        {
-            const double frequency = bottom * math::Exp(logSpan * point / (points - 1));
-            const double omega = 2.0 * piDouble * frequency;
-            const double numRe = n0 - n2 * omega * omega, numIm = n1 * omega;
-            const double denRe = d0 - d2 * omega * omega, denIm = d1 * omega;
-            const double denNorm = denRe * denRe + denIm * denIm;
-            const double hRe = (numRe * denRe + numIm * denIm) / denNorm;
-            const double hIm = (numIm * denRe - numRe * denIm) / denNorm;
-            std::array<double, piezoSaddleTaps> zRe {}, zIm {};
-            for (int k = 0; k < fitTaps; ++k)
-            {
-                double s = 0.0;
-                double c = 1.0;
-                math::SinCos(k * omega * period, s, c);
-                zRe[static_cast<std::size_t>(k)] = c;
-                zIm[static_cast<std::size_t>(k)] = -s;
-            }
-            const double aRe = 1.0 + a1 * zRe[1] + a2 * zRe[2];
-            const double aIm = a1 * zIm[1] + a2 * zIm[2];
-            const double haRe = hRe * aRe - hIm * aIm;
-            const double haIm = hRe * aIm + hIm * aRe;
-            double delaySin = 0.0;
-            double delayRe = 1.0;
-            math::SinCos(fitTargetDelay * omega * period, delaySin, delayRe);
-            const double delayIm = -delaySin;
-            const double targetRe0 = haRe * delayRe - haIm * delayIm;
-            const double targetIm0 = haRe * delayIm + haIm * delayRe;
-            const double hMagnitude = math::Sqrt(hRe * hRe + hIm * hIm);
-            const double weight = 1.0 / math::Sqrt(hMagnitude * (aRe * aRe + aIm * aIm));
-            const auto last = static_cast<std::size_t>(freeTaps);
-            // b_last = dc - sum(b_0..b_previous) makes DC transmission exactly
-            // one before float storage, including the explicit delay.
-            const double targetRe = targetRe0 - dc * zRe[last];
-            const double targetIm = targetIm0 - dc * zIm[last];
-            std::array<double, maximumFree> realRow {}, imaginaryRow {};
-            for (int j = 0; j < freeTaps; ++j)
-            {
-                const auto uj = static_cast<std::size_t>(j);
-                realRow[uj] = weight * (zRe[uj] - zRe[last]);
-                imaginaryRow[uj] = weight * (zIm[uj] - zIm[last]);
-            }
-            if (!solver.AddRow(realRow.data(), weight * targetRe)
-                || !solver.AddRow(imaginaryRow.data(), weight * targetIm))
-                return false;
-        }
-        std::array<double, maximumFree> solution {};
-        if (!solver.Solve(solution.data()))
-            return false;
-        out = {};
-        double sum = 0.0;
-        for (int k = 0; k < freeTaps; ++k)
-        {
-            out.b[static_cast<std::size_t>(fitOffset + k)]
-                = static_cast<float>(solution[static_cast<std::size_t>(k)]);
-            sum += solution[static_cast<std::size_t>(k)];
-        }
-        out.b[static_cast<std::size_t>(fitOffset + freeTaps)] = static_cast<float>(dc - sum);
-        out.a1 = static_cast<float>(a1);
-        out.a2 = static_cast<float>(a2);
-        return true;
+    constexpr protocodus::dsp::circuits::PiezoSaddle saddle {
+        D::saddleMass, D::elementHz, D::elementLoss, D::bridgeConductance
     };
-
-    PiezoSaddleFilter filter;
-    if (tryFit(taps, targetDelay, offset, filter))
-        return filter;
-    if (!shortFit && tryFit(5, 0, piezoSaddleLatency, filter))
-        return filter;
-    // Fallback: delayed unity-DC filter (1 + a1 z^-1 + a2 z^-2 poles preserved).
-    filter = {};
-    filter.b[static_cast<std::size_t>(piezoSaddleLatency)] = static_cast<float>(dc);
-    filter.a1 = static_cast<float>(a1);
-    filter.a2 = static_cast<float>(a2);
-    return filter;
+    return saddle.DesignDelayed(sampleRate, impedance);
 }
 
 void AculeleEngine::resetPiezo() noexcept

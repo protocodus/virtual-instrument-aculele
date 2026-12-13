@@ -13,6 +13,7 @@
 #include "OutputStage.h"
 #include "PerformanceRealism.h"
 #include "ProtocodusDSP/Circuits/PiezoPreamp.h"
+#include "ProtocodusDSP/Circuits/PiezoSaddle.h"
 #include "ProtocodusDSP/Filters/AxialStretch.h"
 #include "ProtocodusDSP/Filters/AxialWave.h"
 #include "ProtocodusDSP/Filters/FixedDerivative.h"
@@ -744,13 +745,10 @@ private:
     // numerator fit (renderPiezo). Twenty taps make the 44.1/48 kHz fit
     // accurate for this ukulele's higher bridge conductance; the seven
     // samples of numerical delay are included in outputLatency above.
-    static constexpr int piezoSaddleTaps = 20;
-    static constexpr int piezoSaddleLatency = 7;
-    struct PiezoSaddleFilter
-    {
-        std::array<float, piezoSaddleTaps> b {};
-        float a1 { 0.0f }, a2 { 0.0f };
-    };
+    using PiezoSaddleFilter = protocodus::dsp::circuits::PiezoSaddle::Delayed;
+    static constexpr int piezoSaddleTaps = PiezoSaddleFilter::taps;
+    static_assert(outputLatency == PiezoSaddleFilter::latencySamples
+        + protocodus::dsp::circuits::PiezoPreamp::latencySamples + 1);
     static PiezoSaddleFilter designPiezoSaddle(double sampleRate,
                                                double stringImpedanceSum) noexcept;
     static constexpr int piezoSaddleBankHalf = 32;

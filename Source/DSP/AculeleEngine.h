@@ -1669,12 +1669,8 @@ private:
                                                   int stringIndex) const noexcept;
     // Cache the frequency-independent terms for the configured bank.
     // Aculele blends the secondary modes in float and projects in double.
-    struct BridgeMobilityTable : protocodus::dsp::modal::BridgeResponse<bridgeModeCount, float, double>
-    {
-        std::array<std::uint32_t, 13> key {};
-        bool valid { false };
-    };
-    const BridgeMobilityTable& bridgeMobilityTable() const noexcept;
+    using BridgeDesign = protocodus::dsp::modal::BridgeDesign<bridgeModeCount, float, double>;
+    using BridgeMobilityTable = BridgeDesign::Response;
     float bridgePhaseDelay(const PortMobility& port, float frequency,
                            int stringIndex) const noexcept;
     // How far, as a fraction of the request, the pair of modes the two
@@ -2154,10 +2150,6 @@ private:
     // Advanced whenever engine state that configureVoice reads changes; see
     // VoiceConfigurationKey. Starts past the keys' never-matching zero.
     std::uint64_t voiceConfigurationGeneration_ { 1 };
-    float bridgeShapeA0_ { 1.0f };
-    float bridgeShapeT1_ { 1.0f };
-    float bridgeShapePlate_ { 1.0f };
-    float bridgeShapeT1UpperHz_ { 0.0f };
     // Motion plus total/body loads, each in heave and normalized rock.
     // Unlike acoustic histories these never re-prime at a note boundary.
     std::array<FixedDerivative, 6> bridgePowerDerivatives_ {};
@@ -2255,7 +2247,7 @@ private:
     // Medium and large modal banks, room buffers, lookup tables and voices_.
     BridgeLoad bridgeLoad_ {};
     BridgeLoad fadingBridgeLoad_ {};
-    mutable BridgeMobilityTable bridgeMobilityTable_ {};
+    BridgeMobilityTable bridgeMobilityTable_ {};
     // What renderBody runs: the two banks as BodyBank lanes, with their states.
     BodyBank bodyBank_ {}, fadingBodyBank_ {};
     std::array<PiezoSaddleFilter, piezoSaddleBankSize> piezoSaddleBank_ {};

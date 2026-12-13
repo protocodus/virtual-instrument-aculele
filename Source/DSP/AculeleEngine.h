@@ -17,6 +17,7 @@
 #include "ProtocodusDSP/Filters/AxialStretch.h"
 #include "ProtocodusDSP/Filters/AxialWave.h"
 #include "ProtocodusDSP/Filters/FixedDerivative.h"
+#include "ProtocodusDSP/Filters/FretFriction.h"
 #include "ProtocodusDSP/Filters/SecondOrderAllpass.h"
 #include "ProtocodusDSP/Filters/StereoContour.h"
 #include "ProtocodusDSP/Filters/StringLoss.h"
@@ -1175,7 +1176,7 @@ private:
         // Continuous longitudinal pad motion, independent of pitch/tension
         // vibrato. Its tiny friction source uses the existing arrival queue;
         // emitted packets retain their own flight times through re-plucks.
-        struct FretMotion
+        struct FretMotion : protocodus::dsp::filters::FretFriction
         {
             double length { 0.3759 };
             // A finger arriving along the string from the fret it held
@@ -1187,18 +1188,7 @@ private:
             // at the pluck's contact (firePluck), which re-primes the motion;
             // zero for none.
             double arrivalFrom { 0.0 };
-            // This shift's own finger pressure, as a force gain, and the
-            // slow wander of the friction along it (shiftGesture).
-            float gesture { 1.0f };
-            float wobble { 0.0f };
             float speed { 0.0f };
-            float emittedForce { 0.0f };
-            float sourceWave { 0.0f };
-            float forceGain { 0.0f };
-            float lowCoefficient { 0.0f }, highCoefficient { 0.0f };
-            float low { 0.0f }, high { 0.0f };
-            float leak { 0.0f };
-            int remaining { 0 };
         };
         // The string's own lengthwise force at the saddle: the stretch its
         // vibration adds, carried there by its longitudinal waves
@@ -2080,6 +2070,7 @@ private:
     PerformanceRealism performanceRealism_ {};
     double sampleRate_ { 48000.0 };
     float inverseSampleRate_ { 1.0f / 48000.0f };
+    protocodus::dsp::filters::FretFriction::Rates fretFrictionRates_ {};
     float sampleRateRatio_ { 1.0f };
     float sqrtSampleRateRatio_ { 1.0f };
     float inverseSampleRateRatio_ { 1.0f };

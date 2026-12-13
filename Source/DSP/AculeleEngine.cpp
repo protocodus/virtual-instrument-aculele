@@ -7274,7 +7274,7 @@ void AculeleEngine::initialisePluck(Voice& voice, int stringIndex,
     voice.returnSamples = 0;
     // A new pluck ends a key-up's touch still sounding: its drive stops and
     // what its stages and travel hold runs out on its own.
-    voice.releaseNoiseTouch = 0.0f;
+    voice.releaseTouch.amplitude = 0.0f;
     voice.peakLevel = voice.level;
     voice.releaseVelocity = -1.0f;
 }
@@ -7314,10 +7314,7 @@ void AculeleEngine::returnToOpenString(Voice& voice, int stringIndex,
     // out (it ends before the hand's T60 and 80 ms do); a reset stops it.
     if (clearDelay)
     {
-        voice.releaseNoiseSamples = 0;
-        voice.releaseNoiseTouch = 0.0f;
-        voice.releaseNoiseStage1 = voice.releaseNoiseStage2 = 0.0f;
-        voice.releaseNoiseLaunched = 0.0f;
+        voice.releaseTouch.Stop();
         voice.releaseNoiseTravel.active = false;
         voice.releaseStepAge = -1;
         voice.releaseStepRise = voice.releaseStepForce
@@ -7472,7 +7469,7 @@ void AculeleEngine::captureTail(Voice& voice) noexcept
     // Fractional release responses are already emitted string packets too.
     // Freeze their remaining arrival times before moving the old string into
     // its retained branch; fresh contacts then start with their own section.
-    drainReleaseNoiseTravel(voice);
+    voice.releaseNoiseTravel.Drain(voice.repluckArrivals);
     // The retained wave overlaps the newly released pluck as a second virtual
     // string state. Its nominal 10 ms post-release T60 is provisional.
     // Laurson, Erkut, Valimaki and Kuuskankare (CMJ 25(3), 2001,
@@ -10644,7 +10641,7 @@ void AculeleEngine::startReleaseNoise(Voice& voice, bool fretSide) noexcept
     if (!(period > 1.0f))
         return;
     // Keep the earlier contact's attributes while freezing its residue.
-    drainReleaseNoiseTravel(voice);
+    voice.releaseNoiseTravel.Drain(voice.repluckArrivals);
     auto& state = voice.releaseNoiseState;
     const auto draw = [&state] { return math::SignedXorShift32(state); };
     const float rv = voice.releaseVelocity;
@@ -10709,91 +10706,9 @@ void AculeleEngine::startReleaseNoise(Voice& voice, bool fretSide) noexcept
         return;
     // The envelope is the difference of a rise and a fall, zero at the
     // key-up and normalised to peak at one: the landing takes 1.5 ms.
-    const auto envelope = [rate] (float riseSeconds, float fallTime,
-                                  float& riseDecay, float& fallDecay)
-    {
-        riseDecay = math::Exp(-1.0f / (riseSeconds * rate));
-        fallDecay = math::Exp(-1.0f / (fallTime * rate));
-        const float peakTime = math::Log(fallTime / riseSeconds)
-            * riseSeconds * fallTime / (fallTime - riseSeconds);
-        return 1.0f / (math::Exp(-peakTime / fallTime)
-                       - math::Exp(-peakTime / riseSeconds));
-    };
-    const float touchPeak = envelope(0.0015f, fallSeconds,
-        voice.releaseNoiseRiseDecay, voice.releaseNoiseFallDecay);
     const float brushFall = 0.016f * (1.0f + 0.25f * draw());
-    // The touch is white under two one-pole stages at the skin's corner,
-    // scaled to unit RMS for the uniform draw (variance 1/3): the pair's
-    // impulse response a^2 (n + 1) r^n has energy a^4 (1 + r^2)/(1 - r^2)^3.
-    const double a = 1.0 - math::Exp(-2.0 * static_cast<double>(pi)
-        * static_cast<double>(corner) / static_cast<double>(rate));
-    const double r = 1.0 - a;
-    const double pairEnergy = a * a * a * a * (1.0 + r * r)
-        / ((1.0 - r * r) * (1.0 - r * r) * (1.0 - r * r));
-    const float touchGain = static_cast<float>(
-        1.0 / math::Sqrt(pairEnergy / 3.0));
-    voice.releaseNoiseCoefficient = static_cast<float>(a);
-    voice.releaseNoiseTouch = touchRms * touchGain * touchPeak;
-    voice.releaseNoiseFall = voice.releaseNoiseRise = 1.0f;
-    // What a period's worth of force does is the string's own motion; the
-    // launched displacement leaks at the fundamental (or half the corner),
-    // which keeps it bounded.
-    const double low = 1.0 - math::Exp(-2.0 * static_cast<double>(pi)
-        * static_cast<double>(std::min(fundamental, 0.5f * corner))
-        / static_cast<double>(rate));
-    voice.releaseNoiseLeak = static_cast<float>(1.0 - low);
-    // Twelve fall times (-104 dB) of the longer fall and the stages'
-    // ring-down. A touch still running from an earlier key-up is replaced:
-    // its stages carry on from where they are, so nothing steps.
-    const float longest = std::max(fallSeconds, brushFall);
-    voice.releaseNoiseSamples = static_cast<int>(math::Ceil(
-        12.0f * longest * rate + 24.0f / static_cast<float>(a)
-        + 12.0f / static_cast<float>(low)));
-    // A finger presses down on the string, so mostly normal to the top,
-    // with the pad's slip across it the parallel share.
-    voice.releaseNoiseNormal = 0.8660254f;
-    voice.releaseNoiseParallel = 0.5f;
-    // An earlier contact's emitted packets keep their old flight times.
-    // Drain its small fractional-filter residue before adopting this new
-    // contact; the already queued integer-delay packets are never reset.
-    voice.releaseNoiseTravel.Reset(0.5f * position * period,
-                                   (1.0f - 0.5f * position) * period, activeDelaySamples());
-}
-
-void AculeleEngine::queueReleaseNoisePaths(Voice& voice,
-    const std::array<float, 2>& paths, int offset) noexcept
-{
-    for (std::size_t i = 0; i < paths.size(); ++i)
-    {
-        const float local = i == 0 ? paths[i] : -paths[i];
-        if (math::Abs(local) < 1.0e-30f)
-            continue;
-        voice.repluckArrivals.add(offset + voice.releaseNoiseTravel.taps[i].whole,
-            voice.releaseNoiseNormal * local, voice.releaseNoiseParallel * local);
-    }
-}
-
-int AculeleEngine::drainReleaseNoiseTravel(Voice& voice) noexcept
-{
-    auto& travel = voice.releaseNoiseTravel;
-    // Release geometry has period >1 and position >=.02: its shortest
-    // first-order path is >.01 samples (|pole| <.98021); second-order residuals
-    // lie in [1.1,2.1), with absolute feedback sum <.875. The input/state
-    // bound is (1+|pole|)/(1-|pole|)*FLT_MAX < 3.5e40 for first order.
-    // .98021^8192*3.5e40 < 3e-31; the second-order pair bound is smaller.
-    // 8192 zero samples therefore drain finite float-range inputs below the
-    // existing 1e-30 waveguide floor. No integer-delay history is scanned.
-    constexpr int maximumDrain = 8192;
-    constexpr double waveguideFloor = 1.0e-30;
-    int samples = 0;
-    while (travel.active && samples < maximumDrain)
-    {
-        const auto paths = travel.Process(0.0f);
-        queueReleaseNoisePaths(voice, paths, samples++);
-        if (travel.Quiet(waveguideFloor))
-            travel.active = false;
-    }
-    return samples;
+    voice.releaseTouch.Begin(rate, corner, fundamental, touchRms, fallSeconds, brushFall);
+    voice.releaseNoiseTravel.Begin(position, period, activeDelaySamples());
 }
 
 void AculeleEngine::primeFretMotion(Voice& voice) noexcept
@@ -11143,40 +11058,13 @@ void AculeleEngine::renderFretMotion(Voice& voice, int stringIndex) noexcept
 
 float AculeleEngine::renderReleaseNoise(Voice& voice) noexcept
 {
-    if (voice.releaseNoiseSamples <= 0)
-        return 0.0f;
-    if (--voice.releaseNoiseSamples == 0)
-    {
-        voice.releaseNoiseTouch = 0.0f;
-        voice.releaseNoiseStage1 = voice.releaseNoiseStage2 = 0.0f;
-        voice.releaseNoiseLaunched = 0.0f;
-        return 0.0f;
-    }
-    const float touch = voice.releaseNoiseTouch
-        * (voice.releaseNoiseFall - voice.releaseNoiseRise);
-    voice.releaseNoiseFall *= voice.releaseNoiseFallDecay;
-    voice.releaseNoiseRise *= voice.releaseNoiseRiseDecay;
-    const float white = math::SignedXorShift32(voice.releaseNoiseState) * touch;
-    const float a = voice.releaseNoiseCoefficient;
-    voice.releaseNoiseStage1 += a * (white - voice.releaseNoiseStage1);
-    voice.releaseNoiseStage2 += a * (voice.releaseNoiseStage1
-                                     - voice.releaseNoiseStage2);
-    voice.releaseNoiseLaunched = voice.releaseNoiseLeak
-        * voice.releaseNoiseLaunched + voice.releaseNoiseStage2;
-    return voice.releaseNoiseLaunched;
+    return voice.releaseTouch.Next(voice.releaseNoiseState);
 }
 
 ACULELE_NOINLINE void AculeleEngine::addReleaseNoise(
     Voice& voice) noexcept
 {
-    const float noise = renderReleaseNoise(voice);
-    if (voice.releaseNoiseTravel.active || noise != 0.0f)
-    {
-        // Frozen Thiran and integer delay commute. Fractional filtering
-        // here preserves the original response; whole flight times belong
-        // to the queued packets, independent of later contact geometry.
-        queueReleaseNoisePaths(voice, voice.releaseNoiseTravel.Process(noise));
-    }
+    voice.releaseNoiseTravel.Send(voice.repluckArrivals, renderReleaseNoise(voice));
 }
 
 // The string's own lengthwise force at the saddle. A string stretched by its
@@ -12124,7 +12012,7 @@ void AculeleEngine::process(float* left, float* right, const OutputBuses& buses,
                         += voice.legatoParallelGain * local * voice.loops[1].appliedReleaseGain;
                 }
             }
-            if (voice.releaseNoiseSamples > 0 || voice.releaseNoiseTravel.active)
+            if (voice.releaseTouch.remaining > 0 || voice.releaseNoiseTravel.active)
                 addReleaseNoise(voice);
             if (anticipations_[static_cast<std::size_t>(string)].pending)
                 advanceAnticipation(voice, string);

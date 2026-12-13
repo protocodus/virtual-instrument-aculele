@@ -18,6 +18,7 @@
 #include "ProtocodusDSP/Filters/AxialWave.h"
 #include "ProtocodusDSP/Filters/FixedDerivative.h"
 #include "ProtocodusDSP/Filters/FretFriction.h"
+#include "ProtocodusDSP/Filters/ReleaseTouch.h"
 #include "ProtocodusDSP/Filters/SecondOrderAllpass.h"
 #include "ProtocodusDSP/Filters/StereoContour.h"
 #include "ProtocodusDSP/Filters/StringLoss.h"
@@ -1462,19 +1463,7 @@ private:
         // The key-up's sound (startReleaseNoise).
         float releaseVelocity { -1.0f };
         float peakLevel { 0.0f };
-        float releaseNoiseTouch { 0.0f };
-        float releaseNoiseFall { 0.0f };
-        float releaseNoiseRise { 0.0f };
-        float releaseNoiseFallDecay { 0.0f };
-        float releaseNoiseRiseDecay { 0.0f };
-        float releaseNoiseCoefficient { 0.0f };
-        float releaseNoiseStage1 { 0.0f };
-        float releaseNoiseStage2 { 0.0f };
-        float releaseNoiseLeak { 0.0f };
-        float releaseNoiseLaunched { 0.0f };
-        float releaseNoiseNormal { 0.0f };
-        float releaseNoiseParallel { 0.0f };
-        int releaseNoiseSamples { 0 };
+        protocodus::dsp::filters::ReleaseTouch releaseTouch {};
         std::uint32_t releaseNoiseState { 1 };
         FretMotion fretMotion {};
         std::uint32_t fretMotionNoiseState { 1 };
@@ -1540,7 +1529,7 @@ private:
         ContactTravel legatoContactTravel {};
         // The arrival queue owns the integer flight times of released
         // packets, so the two allpasses only need the last two inputs.
-        protocodus::dsp::filters::ThiranFractionalPair releaseNoiseTravel {};
+        protocodus::dsp::filters::ReleaseTravel releaseNoiseTravel {};
         ContactTravel tailContactTravel {};
         // The connected finger's already emitted and remaining contact and
         // fret-friction source belongs to this retained wave on a re-pluck.
@@ -1904,10 +1893,6 @@ private:
     // beginRelease and muteVacatedString, rendered and launched from the
     // damping contact.
     void startReleaseNoise(Voice& voice, bool fretSide) noexcept;
-    void queueReleaseNoisePaths(Voice& voice,
-                               const std::array<float, 2>& paths,
-                               int offset = 0) noexcept;
-    int drainReleaseNoiseTravel(Voice& voice) noexcept;
     static void primeFretMotion(Voice& voice) noexcept;
     void planShiftArrival(Voice& voice, const HandFinger& previous,
                           bool previousKeyDown) noexcept;

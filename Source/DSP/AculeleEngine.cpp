@@ -7878,16 +7878,8 @@ double AculeleEngine::plectrumSlipPole(const Voice& voice,
         ? unbentWaveSpeed : unbentWaveSpeed * voice.bendWaveSpeedScale;
     const float heldMetres = math::Abs(releasedAmplitude)
         * std::max(physicalCalibration_.steelDisplacementScaleMetres, 1.0e-4f);
-    const float a = clamp(heldDistance, 1.0e-3f, 0.999f * soundingLength);
-    const float releaseSpeed = 0.5f * waveSpeed * heldMetres
-        * (1.0f / a + 1.0f / (soundingLength - a));
-    if (!(releaseSpeed > 0.0f))
-        return 0.0;
-    const double tauSamples = static_cast<double>(edgeRadius / releaseSpeed)
-        * static_cast<double>(sampleRate_);
-    if (!(tauSamples > 1.0e-3) || !math::IsFinite(tauSamples))
-        return 0.0;
-    return math::Exp(-1.0 / tauSamples);
+    return pickups::PickRelease::SlipPole(sampleRate_, waveSpeed, heldMetres,
+                                          heldDistance, soundingLength, edgeRadius);
 }
 
 // The slip scales each of the string's harmonics by |1/(1 + j omega tau)|,
@@ -8106,7 +8098,9 @@ void AculeleEngine::writePickRelease(StringLoop& loop, int length, float height,
                                      float referenceDelay, float period,
                                      double bendingWidth) noexcept
 {
-    pickups::PickRelease release(position, aperture, modes);
+    using Profile = pickups::PickRelease;
+    using Law = Profile::VelocityLaw;
+    Profile release(position, aperture, modes);
     // The fitted level law describes the displacement the tip leaves behind;
     // the velocity it also leaves is energy on top of that. Redistributing
     // one fitted energy between the two instead was tried and read worse on
@@ -8127,12 +8121,7 @@ void AculeleEngine::writePickRelease(StringLoop& loop, int length, float height,
     // X < 0 the cross term is taken as |X|, which adds its energy a little
     // short (0.5 dB of the hump's at X/sqrt(share D V) = 0.03) but continuous.
     const bool keepPolarity = performanceRealism_.pickReleaseDirection;
-    const auto solvedHump = [keepPolarity] (double added, double cross, double velocity)
-    {
-        const double magnitude = added
-            / (math::Abs(cross) + math::Sqrt(cross * cross + added * velocity));
-        return keepPolarity || cross >= 0.0 ? magnitude : -magnitude;
-    };
+    const auto law = keepPolarity ? Law::FixedPolarity : Law::FollowCross;
     // The share is solved on the 48 kHz grid at every host rate. The waves
     // are continuous, so the hump's height over the rest's is a property of
     // the shape, not of the grid it is written on; but the summed squared
@@ -8155,33 +8144,17 @@ void AculeleEngine::writePickRelease(StringLoop& loop, int length, float height,
     // kink moves X, and a period one sample off moved the hump by up to
     // 1.7 dB. At 48 kHz the solve is the one on the written grid, as it was.
     const float rest = height;
-    const bool referenceGrid = sampleRate_ != 48000.0;
-    bool referenceSolved = false;
+    const bool referenceSolved = sampleRate_ != 48000.0;
     double referenceHump = 0.0;
-    if (referenceGrid)
+    if (referenceSolved)
     {
-        // The kept arrays serve as the reference's scratch: the host pass
-        // below rewrites them before the write reads them. A pluck not
-        // tuned for a pick (the technique changed while it waited) takes
-        // this period rescaled.
-        const double periodAt48k = referenceDelay > 0.0f
-            ? static_cast<double>(referenceDelay)
-            : static_cast<double>(loop.targetDelay) * 48000.0 / sampleRate_;
-        const int grid = std::clamp(
-            static_cast<int>(math::Round(periodAt48k)),
-            8, std::min(activeDelaySamples() - 3,
-                        static_cast<int>(pickReleaseDisplacement_.size())));
-        const double referencePole = slipPole > 0.0
-            ? math::Pow(slipPole, sampleRate_ / 48000.0) : 0.0;
-        // The kink is a share of the line it is written on, which is the
-        // string's period over that line's rounded length (initialisePluck);
-        // the same point on the string is its own share of the 48 kHz line.
-        const float hostShare = release.Position();
-        release.SetApex(static_cast<float>(static_cast<double>(hostShare) * length
-            * (48000.0 / sampleRate_) / grid));
-        const auto reference = release.EnergiesOn(grid, pickReleaseDisplacement_,
-                                                   pickReleaseVelocity_);
-        referenceSolved = true;
+        const auto mapped = release.ReferenceAt48k(sampleRate_, length, slipPole,
+            loop.targetDelay, referenceDelay,
+            std::min(activeDelaySamples() - 3, static_cast<int>(pickReleaseDisplacement_.size())));
+        const int grid = mapped.length;
+        const double referencePole = mapped.pole;
+        release.SetApex(mapped.position);
+        auto reference = release.EnergiesOn(grid, pickReleaseDisplacement_, pickReleaseVelocity_);
         if (reference.velocity > 0.0)
         {
             const double share = static_cast<double>(releaseShare);
@@ -8201,37 +8174,31 @@ void AculeleEngine::writePickRelease(StringLoop& loop, int length, float height,
                 for (int sample = 0; sample < grid; ++sample)
                     pickReleaseDisplacement_[static_cast<std::size_t>(sample)]
                         = releaseSlipFrame_[static_cast<std::size_t>(sample)];
-                const auto slipped = pickups::PickRelease::SlippedOn(grid,
-                    [this] (int sample)
-                    {
-                        return static_cast<double>(pickReleaseDisplacement_[
-                            static_cast<std::size_t>(sample - 1)]);
-                    },
-                    [this] (int sample)
-                    {
-                        return pickReleaseVelocity_[static_cast<std::size_t>(sample - 1)];
-                    });
-                referenceHump = solvedHump(share * slipped.displacement,
-                                           slipped.cross, reference.velocity);
+                reference = Profile::SlippedOn(grid, pickReleaseDisplacement_,
+                                               pickReleaseVelocity_, reference.velocity);
             }
-            else
-                referenceHump = solvedHump(share * reference.displacement,
-                                           reference.cross, reference.velocity);
+            referenceHump = Profile::VelocityRatio(share * reference.displacement,
+                                                    reference.cross, reference.velocity, law);
         }
+        release.SetApex(position);
     }
 
-    if (referenceSolved)
-        release.SetApex(position);
-
-    // Kept for the write pass below, which reads the same phases.
-    const auto host = release.EnergiesOn(length, pickReleaseDisplacement_, pickReleaseVelocity_);
+    // Only the grid used to solve the level needs a slope energy pass.
+    Profile::Energies host;
     float hump = 0.0f;
     if (referenceSolved)
+    {
+        host.retained = release.WriteOn(length, pickReleaseDisplacement_, pickReleaseVelocity_);
         hump = rest * static_cast<float>(referenceHump);
-    else if (host.velocity > 0.0)
-        hump = rest * static_cast<float>(solvedHump(
-            static_cast<double>(releaseShare) * host.displacement,
-            host.cross, host.velocity));
+    }
+    else
+    {
+        host = release.EnergiesOn(length, pickReleaseDisplacement_, pickReleaseVelocity_);
+        if (host.velocity > 0.0)
+            hump = rest * static_cast<float>(Profile::VelocityRatio(
+                static_cast<double>(releaseShare) * host.displacement,
+                host.cross, host.velocity, law));
+    }
 
     // The plucked shape every calibration was fitted with is this rest state
     // advanced by half the apex phase and negated: initialisePluck's
@@ -8295,10 +8262,10 @@ void AculeleEngine::writePickRelease(StringLoop& loop, int length, float height,
                 wrapDelayIndex(loop.writeIndex - sample))])
                 / static_cast<double>(-rest);
         };
-        const auto slipped = pickups::PickRelease::SlippedOn(length, lineAt, velocityAt);
-        hump = rest * static_cast<float>(solvedHump(
+        const auto slipped = Profile::SlippedOn(length, lineAt, velocityAt);
+        hump = rest * static_cast<float>(Profile::VelocityRatio(
             static_cast<double>(releaseShare) * slipped.displacement,
-            slipped.cross, host.velocity));
+            slipped.cross, host.velocity, law));
     }
     const float humpEndpoint = humpFrame(1);
     for (int sample = 1; sample <= length; ++sample)

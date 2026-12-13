@@ -32,7 +32,7 @@ struct AculeleEngineTestAccess
     static float maximum(const AculeleEngine& e) { return e.piezoSaddleMaximum_; }
     static float anchor(const AculeleEngine& e) { return e.piezoSaddleAnchor_; }
     static float selected(const AculeleEngine& e) { return e.piezoSaddleImpedance_; }
-    static float junction(const AculeleEngine& e) { return e.lastImpedanceSum_; }
+    static float junction(const AculeleEngine& e) { return e.lastSaddleLoad_.sum; }
     static double settledPortTolerance(const AculeleEngine& e)
     {
         // Each of the two existing float followers stalls once its update

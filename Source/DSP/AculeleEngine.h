@@ -1009,6 +1009,7 @@ private:
     // units. Each string at lever arm u presents force and u times force.
     // The last mode carries the broadband plate conductance floor.
     using BridgeDrive = protocodus::dsp::modal::BridgeDrive;
+    using SaddleDrive = protocodus::dsp::modal::SaddleDrive;
     using BridgeLoad = protocodus::dsp::modal::BridgeMobility<bridgeModeCount + 1>;
 
     // One radiation mode's coefficients, as configureBody places them:
@@ -2126,9 +2127,7 @@ private:
     // The strings do not leave the bridge when a note ends, so the junction
     // keeps the port they present rather than switching it out from under a
     // body that is still ringing.
-    float lastImpedanceSum_ { 0.0f };
-    float lastImpedanceMoment_ { 0.0f };
-    float lastImpedanceInertia_ { 0.0f };
+    SaddleDrive::Load lastSaddleLoad_ {};
     bool bridgeDerivativesNeedPriming_ { true };
     bool bridgeDerivativesCrossRelease_ { false };
     // A re-pluck merged into a ringing string stepped the junction's wave
@@ -2167,12 +2166,10 @@ private:
     std::array<float, piezoPipelineSamples> micDelayMono_ {};
     int micDelayIndex_ { 0 };
     // The piezo chain (renderPiezo). Each string presses on its own stretch
-    // of the element at its own sensitivity; the weighted sums below mirror
+    // of the element at its own sensitivity; the weighted sums mirror
     // the junction's, and like its port they are held while no string is
     // summed.
     std::array<float, stringCount> piezoStringWeights_ {};
-    float lastPiezoImpedanceSum_ { 0.0f };
-    float lastPiezoImpedanceMoment_ { 0.0f };
     float lastPiezoWave_ { 0.0f };
     float lastPiezoForce_ { 0.0f };
     float piezoSaddleAnchor_ {}, piezoSaddleMaximum_ {};

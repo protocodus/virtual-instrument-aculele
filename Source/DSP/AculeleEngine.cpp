@@ -35,7 +35,6 @@
 #include "ProtocodusDSP/Modal/StringBody.h"
 #include "ProtocodusDSP/Pickups/GaussianAperture.h"
 #include "ProtocodusDSP/Pickups/PickBendingProfile.h"
-#include "ProtocodusDSP/Pickups/PickRelease.h"
 
 #include <algorithm>
 #include <cassert>

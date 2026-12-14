@@ -1,6 +1,6 @@
 // Unit and engine integration tests for PickBendingProfile and double-precision StringLoop paths.
 #include "DSP/AculeleEngine.h"
-#include "DSP/PickBendingProfile.h"
+#include "ProtocodusDSP/Pickups/PickBendingProfile.h"
 
 #include <algorithm>
 #include <array>
@@ -263,24 +263,24 @@ double harmonicMagnitude(const std::vector<double>& wave, int harmonic)
 void testPickBendingProfile()
 {
     // Zero width disables the correction identically.
-    const aculele::pickBending::Profile zeroProfile(0.02, 0.0);
+    const protocodus::dsp::pickups::PickBendingProfile zeroProfile(0.02, 0.0);
     for (double phase : { -0.5, -0.1, 0.0, 0.25, 0.5 })
-        check(zeroProfile.corner(phase) == 0.0,
+        check(zeroProfile.Corner(phase) == 0.0,
               "PickBendingProfile returns zero when width is zero");
 
     // Periodicity, symmetry, positivity, unimodality, and exact Green integral.
     constexpr double sigma = 0.015;
     constexpr double width = 0.025;
-    const aculele::pickBending::Profile profile(sigma, width);
-    check(std::abs(profile.corner(0.13) - profile.corner(-0.13)) < 1.0e-15,
+    const protocodus::dsp::pickups::PickBendingProfile profile(sigma, width);
+    check(std::abs(profile.Corner(0.13) - profile.Corner(-0.13)) < 1.0e-15,
           "PickBendingProfile corner is even-symmetric");
-    check(std::abs(profile.corner(0.13) - profile.corner(1.13)) < 1.0e-15
-        && std::abs(profile.corner(-0.27) - profile.corner(0.73)) < 1.0e-15,
+    check(std::abs(profile.Corner(0.13) - profile.Corner(1.13)) < 1.0e-15
+        && std::abs(profile.Corner(-0.27) - profile.Corner(0.73)) < 1.0e-15,
           "PickBendingProfile corner is 1-periodic");
-    check(profile.corner(0.0) > profile.corner(0.05)
-        && profile.corner(0.05) > profile.corner(0.2)
-        && profile.corner(0.2) > profile.corner(0.5)
-        && profile.corner(0.5) >= 0.0,
+    check(profile.Corner(0.0) > profile.Corner(0.05)
+        && profile.Corner(0.05) > profile.Corner(0.2)
+        && profile.Corner(0.2) > profile.Corner(0.5)
+        && profile.Corner(0.5) >= 0.0,
           "PickBendingProfile corner is positive and decreases away from zero");
 
     constexpr int grid = 1024;
@@ -289,7 +289,7 @@ void testPickBendingProfile()
     for (int j = 0; j < grid; ++j)
     {
         const double phase = static_cast<double>(j) / static_cast<double>(grid);
-        const double value = profile.corner(phase);
+        const double value = profile.Corner(phase);
         check(std::isfinite(value), "PickBendingProfile corner value is finite");
         dcSum += value;
         for (std::size_t n = 1; n < cosineIntegral.size(); ++n)
@@ -302,7 +302,7 @@ void testPickBendingProfile()
     for (int j = 0; j < grid; ++j)
     {
         const double phase = static_cast<double>(j) / static_cast<double>(grid);
-        dipoleDcSum += profile.corner(phase - 0.13) - profile.corner(phase - 0.87);
+        dipoleDcSum += profile.Corner(phase - 0.13) - profile.Corner(phase - 0.87);
     }
     check(std::abs(dipoleDcSum / static_cast<double>(grid)) < 1.0e-14,
           "PickBendingProfile opposite-corner correction adds zero DC");
@@ -317,9 +317,9 @@ void testPickBendingProfile()
     }
 
     // Exercise the asymptotic scaledErfc branch (x >= 26.0) when sigma >> width.
-    const aculele::pickBending::Profile broadSigma(0.08, 0.001);
-    const double peak = broadSigma.corner(0.0);
-    const double tail = broadSigma.corner(0.45);
+    const protocodus::dsp::pickups::PickBendingProfile broadSigma(0.08, 0.001);
+    const double peak = broadSigma.Corner(0.0);
+    const double tail = broadSigma.Corner(0.45);
     check(std::isfinite(peak) && peak > 0.0 && std::isfinite(tail) && tail >= 0.0,
           "PickBendingProfile stays finite in asymptotic scaledErfc regime");
 }

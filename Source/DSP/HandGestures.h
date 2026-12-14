@@ -2,6 +2,8 @@
 
 #include "ProtocodusDSP/Math/Builtins.h"
 #include "ProtocodusDSP/Math/FastMath.h"
+#include "ProtocodusDSP/Math/RandomBits.h"
+#include "ProtocodusDSP/Oscillators/ContactGestures.h"
 
 #include <algorithm>
 #include <array>
@@ -78,9 +80,8 @@ public:
         contact.highPole = pole(2.0f * frequency, rate);
         // Normalize the impulse energy of the two-pole band so the contact's
         // noise RMS is independent of sample rate.
-        const double a = contact.lowPole, b = contact.highPole;
-        const double energy = a / (2.0 - a) + b / (2.0 - b)
-            - 2.0 * a * b / (a + b - a * b);
+        const double energy = protocodus::dsp::oscillators::ContactGestures<>::BandpassNoiseEnergy(
+            static_cast<double>(contact.lowPole), static_cast<double>(contact.highPole));
         contact.noiseGain = static_cast<float>(protocodus::dsp::math::Sqrt(3.0 / energy));
         return true;
     }
@@ -95,7 +96,8 @@ public:
             const int age = contact.age++;
             float envelope = 0.0f;
             for (int i = 0; i < contact.count; ++i)
-                envelope += pulse(age - i * contact.spacing, contact.span);
+                envelope += protocodus::dsp::oscillators::ContactGestures<>::QuarticPulse(
+                    age - i * contact.spacing, contact.span);
             envelope /= static_cast<float>(contact.count);
             const float white = draw(contact.random);
             contact.low += contact.lowPole * (white - contact.low);
@@ -145,20 +147,9 @@ private:
         return static_cast<float>(1.0 - protocodus::dsp::math::Exp(-6.283185307179586 * hz / rate));
     }
 
-    static float pulse(int age, int samples) noexcept
-    {
-        if (age < 0 || age >= samples)
-            return 0.0f;
-        const float position = static_cast<float>(age) / static_cast<float>(samples - 1);
-        const float shape = 4.0f * position * (1.0f - position);
-        return shape * shape;
-    }
-
     static float draw(std::uint32_t& state) noexcept
     {
-        state ^= state << 13;
-        state ^= state >> 17;
-        state ^= state << 5;
+        state = protocodus::dsp::math::XorShift32(state);
         return static_cast<float>(state >> 8) / 8388608.0f - 1.0f;
     }
 

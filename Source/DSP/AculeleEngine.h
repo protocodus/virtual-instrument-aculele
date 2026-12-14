@@ -17,9 +17,13 @@
 #include "ProtocodusDSP/Filters/AxialStretch.h"
 #include "ProtocodusDSP/Filters/AxialWave.h"
 #include "ProtocodusDSP/Filters/FixedDerivative.h"
-#include "ProtocodusDSP/Filters/Repluck.h"
+#include "ProtocodusDSP/Filters/FretFriction.h"
+#include "ProtocodusDSP/Filters/ReleaseTouch.h"
 #include "ProtocodusDSP/Filters/SecondOrderAllpass.h"
 #include "ProtocodusDSP/Filters/StereoContour.h"
+#include "ProtocodusDSP/Filters/StringLoss.h"
+#include "ProtocodusDSP/Filters/Thiran.h"
+#include "ProtocodusDSP/Filters/WaveguideContact.h"
 #include "ProtocodusDSP/Filters/WaveguideStorage.h"
 #include "ProtocodusDSP/Math/Complex.h"
 #include "ProtocodusDSP/Modal/BridgeMobility.h"
@@ -660,6 +664,11 @@ private:
         = ACULELE_EXTENDED_SAMPLE_RATES ? 2304 : 1152;
 
 #if ACULELE_EXTENDED_SAMPLE_RATES
+    // Fixed allocation, rate-sized work. All legal active sizes divide the
+    // physical capacity, so existing maximum-ring indices (including the
+    // negative-age initial pluck writes) map into the same active history.
+    // A copied history carries its ring size and only its live storage;
+    // dormant samples are never read, and prepare clears any enlarged span.
     template <std::size_t Capacity>
     using DelayHistory = protocodus::dsp::filters::ActiveDelayHistory<Capacity>;
 #else
@@ -740,7 +749,8 @@ private:
     // samples of numerical delay are included in outputLatency above.
     using PiezoSaddleFilter = protocodus::dsp::circuits::PiezoSaddle::Delayed;
     static constexpr int piezoSaddleTaps = PiezoSaddleFilter::taps;
-    static constexpr int piezoSaddleLatency = PiezoSaddleFilter::latencySamples;
+    static_assert(outputLatency == PiezoSaddleFilter::latencySamples
+        + protocodus::dsp::circuits::PiezoPreamp::latencySamples + 1);
     static PiezoSaddleFilter designPiezoSaddle(double sampleRate,
                                                double stringImpedanceSum) noexcept;
     static constexpr int piezoSaddleBankHalf = 32;
@@ -795,6 +805,9 @@ private:
         void reset() noexcept { Reset(); }
     };
 
+    // Differences span one 48 kHz reference period. A release only shifts
+    // the wave level. A construction step must preserve the preceding slope
+    // or the one-sample hole in the bridge force clicks (audit F14).
     using FixedDerivative = protocodus::dsp::filters::FixedDerivative<
         ACULELE_EXTENDED_SAMPLE_RATES ? 16 : 8>;
 
@@ -856,10 +869,7 @@ private:
         float bendingLossGain { 1.0f };
         float bendingLossA1 { 0.0f };
         float bendingLossA2 { 0.0f };
-        double bendingLossX1 { 0.0 };
-        double bendingLossX2 { 0.0 };
-        double bendingLossY1 { 0.0 };
-        double bendingLossY2 { 0.0 };
+        protocodus::dsp::filters::UnitDcState bendingLossState {};
         // Its viscous-air loss (constantLossSection in AculeleEngine.cpp), in cascade:
         // (g + n1 z^-1 + n2 z^-2) / (1 + a1 z^-1 + a2 z^-2), unit gain at
         // DC, run in the same exact form. Inactive leaves the loop exactly as
@@ -871,10 +881,7 @@ private:
         float constantLossA2 { 0.0f };
         float constantLossN1 { 0.0f };
         float constantLossN2 { 0.0f };
-        double constantLossX1 { 0.0 };
-        double constantLossX2 { 0.0 };
-        double constantLossY1 { 0.0 };
-        double constantLossY2 { 0.0 };
+        protocodus::dsp::filters::UnitDcState constantLossState {};
         // A discrete refret/retune changes intrinsic sections over the same
         // one-roundtrip physical transition as its feedback loss. Histories
         // stay intact; target revisions retain a finite completion deadline.
@@ -924,26 +931,8 @@ private:
         // keeps a landing from moving the string instantaneously. Geometry
         // is frozen at the actual landing, with fractional gather/scatter
         // using one power-normalized spatial basis and its adjoint.
-        struct GestureContact
-        {
-            bool active { false };
-            bool seeded { false };
-            int firstAge { 0 };
-            int secondAge { 0 };
-            std::array<float, 4> spatialWeights { 1.0f, 0.0f, 1.0f, 0.0f };
-            float coupling { 0.0f };
-            float memoryGain { 0.0f };
-            float offsetScale { 0.0f };
-            float memory { 0.0f };
-            int withdrawalSamples { 1 };
-            float withdrawalInverseSamples { 1.0f };
-            float withdrawalScale { 1.0f };
-            std::array<float, 2> previousIncoming {};
-
-            void configure(float strength, int relaxationSamples) noexcept;
-            void withdraw(int remainingSamples) noexcept;
-            void scatter(float& first, float& second) noexcept;
-        } gestureContact {};
+        using GestureContact = protocodus::dsp::filters::WaveguideContact;
+        GestureContact gestureContact {};
     };
 
     struct StringLoop : StringLoopState
@@ -994,6 +983,7 @@ private:
         ACULELE_ALWAYS_INLINE double advanceDelayAndRead(
             float delaySmoothing) noexcept;
         ACULELE_ALWAYS_INLINE void advanceReleaseGain(float releaseGain) noexcept;
+        ACULELE_ALWAYS_INLINE double applyIntrinsicLoss(double reflected) noexcept;
         ACULELE_ALWAYS_INLINE float advance(float delaySmoothing,
                                             float releaseGain) noexcept;
         static ACULELE_ALWAYS_INLINE void advancePair(
@@ -1015,26 +1005,12 @@ private:
         void applyGestureContact() noexcept;
     };
 
-    // Double precision: a direct-form section's coefficients sit within
-    // theta^2 of 2 and 1, and at 384 kHz a float held the bridge's air-mode
-    // group's pole angles to only about 5%, which turned the heave's H1 by
-    // 90 degrees against the rock.
-    // One bridge mode's section, which both coordinates share: lane 0 is
-    // driven by the net force and lane 1 by the moment. Both lanes share one
-    // scalar coefficient set alongside each lane's history and the widened
-    // residues, with natural 8-byte alignment for Jukebox phdsp64.
-    using BridgeMode = protocodus::dsp::modal::BridgeMode;
+    // The saddle uses heave and normalized rock, both in displacement
+    // units. Each string at lever arm u presents force and u times force.
+    // The last mode carries the broadband plate conductance floor.
     using BridgeDrive = protocodus::dsp::modal::BridgeDrive;
-    struct BridgeLoad : protocodus::dsp::modal::BridgeMobility<bridgeModeCount + 1>
-    {
-        void reset() noexcept { Reset(); }
-        void process(const BridgeDrive& drive) noexcept { Process(drive); }
-        void process(const BridgeDrive& drive, BridgeLoad& fading,
-                     float weight) noexcept
-        {
-            Process(drive, fading, weight);
-        }
-    };
+    using SaddleDrive = protocodus::dsp::modal::SaddleDrive;
+    using BridgeLoad = protocodus::dsp::modal::BridgeMobility<bridgeModeCount + 1>;
 
     // One radiation mode's coefficients, as configureBody places them:
     // BodyBank holds the states and renders every mode (BodyBank::render).
@@ -1065,29 +1041,8 @@ private:
     // Local-contact transport. Each tap is a fixed lossless
     // fractional delay; source samples enter once and the ordinary string
     // loop carries every subsequent round trip.
-    struct ContactTravel
-    {
-        struct Tap
-        {
-            int whole { 0 };
-            int order { 0 };
-            double a1 { 0.0 }, a2 { 0.0 };
-            double y1 { 0.0 }, y2 { 0.0 };
-        };
-        std::array<Tap, 2> taps {};
-        int writeIndex { 0 };
-        int historyLength { 0 };
-        int historyRemaining { 0 };
-        bool active { false };
-        DelayHistory<maximumDelaySamples> history {};
-        void reset(float directDelay, float nutDelay) noexcept;
-        std::array<float, 2> process(float source) noexcept;
-        // Fractional sections ahead of the integer flight time. Release
-        // packets are then queued with immutable arrival times, so the next
-        // contact can adopt its own geometry without moving older packets.
-        std::array<float, 2> processFractional(float source) noexcept;
-        bool fractionalQuiet(double bound) const noexcept;
-    };
+    using ContactTravel = protocodus::dsp::filters::WaveguideTravel<
+        maximumDelaySamples, ACULELE_EXTENDED_SAMPLE_RATES != 0>;
 
     // Everything configureVoice's result depends on, reduced to what it is
     // computed from: the engine-wide state configureVoice reads (calibration,
@@ -1223,7 +1178,7 @@ private:
         // Continuous longitudinal pad motion, independent of pitch/tension
         // vibrato. Its tiny friction source uses the existing arrival queue;
         // emitted packets retain their own flight times through re-plucks.
-        struct FretMotion
+        struct FretMotion : protocodus::dsp::filters::FretFriction
         {
             double length { 0.3759 };
             // A finger arriving along the string from the fret it held
@@ -1235,18 +1190,7 @@ private:
             // at the pluck's contact (firePluck), which re-primes the motion;
             // zero for none.
             double arrivalFrom { 0.0 };
-            // This shift's own finger pressure, as a force gain, and the
-            // slow wander of the friction along it (shiftGesture).
-            float gesture { 1.0f };
-            float wobble { 0.0f };
             float speed { 0.0f };
-            float emittedForce { 0.0f };
-            float sourceWave { 0.0f };
-            float forceGain { 0.0f };
-            float lowCoefficient { 0.0f }, highCoefficient { 0.0f };
-            float low { 0.0f }, high { 0.0f };
-            float leak { 0.0f };
-            int remaining { 0 };
         };
         // The string's own lengthwise force at the saddle: the stretch its
         // vibration adds, carried there by its longitudinal waves
@@ -1271,12 +1215,15 @@ private:
             // history belongs to this shape.
             int validAge { 0 };
             bool rereference { true };
+            // A new pluck or a cleared line holds a new shape whose stretch
+            // the hand set up before the release: count its changes from
+            // there, and let what the old one launched ring on.
             // The string's own bridge force, smoothed as Voice::level is
             // but without its floor, and its peak since the line was last
             // rewritten: the quiet-string gate (renderStringAxialForce).
             float drive { 0.0f };
             float drivePeak { 0.0f };
-            std::array<protocodus::dsp::filters::AxialStretch, 2> stretch {};
+            std::array<protocodus::dsp::filters::AxialStretch, 2> loopGeometry {};
             void lineRewritten() noexcept
             {
                 rereference = true;
@@ -1517,19 +1464,7 @@ private:
         // The key-up's sound (startReleaseNoise).
         float releaseVelocity { -1.0f };
         float peakLevel { 0.0f };
-        float releaseNoiseTouch { 0.0f };
-        float releaseNoiseFall { 0.0f };
-        float releaseNoiseRise { 0.0f };
-        float releaseNoiseFallDecay { 0.0f };
-        float releaseNoiseRiseDecay { 0.0f };
-        float releaseNoiseCoefficient { 0.0f };
-        float releaseNoiseStage1 { 0.0f };
-        float releaseNoiseStage2 { 0.0f };
-        float releaseNoiseLeak { 0.0f };
-        float releaseNoiseLaunched { 0.0f };
-        float releaseNoiseNormal { 0.0f };
-        float releaseNoiseParallel { 0.0f };
-        int releaseNoiseSamples { 0 };
+        protocodus::dsp::filters::ReleaseTouch releaseTouch {};
         std::uint32_t releaseNoiseState { 1 };
         FretMotion fretMotion {};
         std::uint32_t fretMotionNoiseState { 1 };
@@ -1593,13 +1528,27 @@ private:
         StringLoop tailParallelLoop {};
         ContactTravel contactTravel {};
         ContactTravel legatoContactTravel {};
-        ContactTravel releaseNoiseTravel {};
+        // The arrival queue owns the integer flight times of released
+        // packets, so the two allpasses only need the last two inputs.
+        protocodus::dsp::filters::ReleaseTravel releaseNoiseTravel {};
         ContactTravel tailContactTravel {};
         // The connected finger's already emitted and remaining contact and
         // fret-friction source belongs to this retained wave on a re-pluck.
         ContactTravel tailLegatoContactTravel {};
         RepluckArrivals repluckArrivals {};
         RepluckArrivals tailRepluckArrivals {};
+
+        auto legatoPulse() noexcept
+        {
+            return protocodus::dsp::filters::LegatoPulse(
+                legatoContactPulse, legatoContactAge, legatoContactSamples);
+        }
+
+        auto tailLegatoPulse() noexcept
+        {
+            return protocodus::dsp::filters::LegatoPulse(
+                tailLegatoContactPulse, tailLegatoContactAge, tailLegatoContactSamples);
+        }
     };
 
     struct BodyOutput
@@ -1609,22 +1558,17 @@ private:
         float upper { 0.0f };
     };
 
-    // The body bank as renderBody runs it: each BodyMode field as its own
-    // array, so four modes advance as one vector operation where the
-    // compiler has vector extensions (the Rack toolchain emits no vectors of
-    // its own). bodyModes_ stays the configured record; load() copies its
-    // coefficients here. The states live here only.
-    struct BodyBank : protocodus::dsp::modal::ForceMomentBank<
-                          bodyModeCount, protocodus::dsp::modal::WideResidueOrder::Terms>
+    // The calibrated microphone contour follows the shared resonators.
+    // Each fading bank keeps its own capture history.
+    struct BodyBank : protocodus::dsp::modal::ForceMomentBank<bodyModeCount,
+        protocodus::dsp::modal::WideResidueOrder::Terms>
     {
-        // A capture correction acts on the summed microphone pressure, not
-        // on the physical modes. Each fading bank keeps its own history.
+        // The fitted contour's six sections (without the guitar contour,
+        // the first three are the ukulele's radiation tilt), then the dip
+        // at the construction's air mode and the dip at its mid-band
+        // peak (MicrophoneBalanceData.h).
         struct CaptureFilter : protocodus::dsp::filters::StereoContour<8>
         {
-            // The fitted contour's six sections (without the guitar contour,
-            // the first three are the ukulele's radiation tilt), then the dip
-            // at the construction's air mode and the dip at its mid-band
-            // peak (MicrophoneBalanceData.h).
             bool enabled { false };
             float gain { 1.0f };
             // The construction's frequencies the last two sections are
@@ -1640,15 +1584,13 @@ private:
             void render(BodyOutput& output) noexcept;
         };
 
+        CaptureFilter captureFilter {};
         bool silent { true };
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
-        // Runtime SIMD tier for BodyBank::render: 1 baseline, 2 AVX2, 3 AVX2+FMA3.
-        // Probed once in AculeleEngine's constructor and prepare(), never on the audio thread.
+        // Probed in the constructor and prepare(), never on the audio thread.
         std::uint8_t simdTier { 1 };
 #endif
-        CaptureFilter captureFilter {};
 
-        static bool heard(const BodyMode& mode) noexcept { return Heard(mode); }
         void load(const std::array<BodyMode, bodyModeCount>& modes,
                   int modeCount, int orderedCount,
                   const std::array<bool, groups>& heardGroups) noexcept
@@ -1661,6 +1603,7 @@ private:
             captureFilter.reset();
             silent = true;
         }
+
         BodyOutput render(float force, float moment) noexcept;
     };
     static_assert(alignof(BodyBank) <= 8,
@@ -1674,10 +1617,6 @@ private:
         return midiFrequency(midiNote) * masterTuneRatio_;
     }
     static float clamp(float value, float low, float high) noexcept;
-    static float phaseDelayForOnePoleMix(float coefficient, float mix,
-                                         float omega) noexcept;
-    static float magnitudeForOnePoleMix(float coefficient, float mix,
-                                        float omega) noexcept;
     static float registeredPluckAperture(float apertureSamples,
                                          float apertureScale,
                                          float referenceDelay,
@@ -1725,13 +1664,10 @@ private:
     using PortMobility = protocodus::dsp::modal::BridgePortMobility;
     [[nodiscard]] PortMobility bridgePortMobility(float frequency,
                                                   int stringIndex) const noexcept;
-    struct BridgeMobilityTable
-        : protocodus::dsp::modal::BridgeResponse<bridgeModeCount, float, double>
-    {
-        std::array<std::uint32_t, 13> key {};
-        bool valid { false };
-    };
-    const BridgeMobilityTable& bridgeMobilityTable() const noexcept;
+    // Cache the frequency-independent terms for the configured bank.
+    // Aculele blends the secondary modes in float and projects in double.
+    using BridgeDesign = protocodus::dsp::modal::BridgeDesign<bridgeModeCount, float, double>;
+    using BridgeMobilityTable = BridgeDesign::Response;
     float bridgePhaseDelay(const PortMobility& port, float frequency,
                            int stringIndex) const noexcept;
     // How far, as a fraction of the request, the pair of modes the two
@@ -1806,8 +1742,6 @@ private:
         const StringLoop& previous, float* alignedIncrements = nullptr) noexcept;
     static void mergeRepluckLoop(StringLoop& fresh, StringLoop& previous,
         float gain, const float* alignedIncrements = nullptr) noexcept;
-    static double gaussianReleaseStep(double argument,
-                                       bool nearestRounding) noexcept;
     void updateTailHandLoss(Voice& voice) noexcept;
     // The Pick technique's released state (FittedPhysicalData.h): a rest
     // triangle of this height with its apex at position, a fraction of the
@@ -1952,10 +1886,6 @@ private:
     // beginRelease and muteVacatedString, rendered and launched from the
     // damping contact.
     void startReleaseNoise(Voice& voice, bool fretSide) noexcept;
-    void queueReleaseNoisePaths(Voice& voice,
-                               const std::array<float, 2>& paths,
-                               int offset = 0) noexcept;
-    int drainReleaseNoiseTravel(Voice& voice) noexcept;
     static void primeFretMotion(Voice& voice) noexcept;
     void planShiftArrival(Voice& voice, const HandFinger& previous,
                           bool previousKeyDown) noexcept;
@@ -2118,6 +2048,7 @@ private:
     PerformanceRealism performanceRealism_ {};
     double sampleRate_ { 48000.0 };
     float inverseSampleRate_ { 1.0f / 48000.0f };
+    protocodus::dsp::filters::FretFriction::Rates fretFrictionRates_ {};
     float sampleRateRatio_ { 1.0f };
     float sqrtSampleRateRatio_ { 1.0f };
     float inverseSampleRateRatio_ { 1.0f };
@@ -2196,13 +2127,11 @@ private:
     // The strings do not leave the bridge when a note ends, so the junction
     // keeps the port they present rather than switching it out from under a
     // body that is still ringing.
-    float lastImpedanceSum_ { 0.0f };
-    float lastImpedanceMoment_ { 0.0f };
-    float lastImpedanceInertia_ { 0.0f };
+    SaddleDrive::Load lastSaddleLoad_ {};
     bool bridgeDerivativesNeedPriming_ { true };
     bool bridgeDerivativesCrossRelease_ { false };
     // A re-pluck merged into a ringing string stepped the junction's wave
-    // variables on the next sample (FixedDerivative::processAcrossStep).
+    // variables on the next sample (FixedDerivative::ProcessAcrossStep).
     bool bridgeDerivativesCrossConfigure_ { false };
     bool prepared_ { false };
     bool suspended_ { false };
@@ -2216,10 +2145,6 @@ private:
     // Advanced whenever engine state that configureVoice reads changes; see
     // VoiceConfigurationKey. Starts past the keys' never-matching zero.
     std::uint64_t voiceConfigurationGeneration_ { 1 };
-    float bridgeShapeA0_ { 1.0f };
-    float bridgeShapeT1_ { 1.0f };
-    float bridgeShapePlate_ { 1.0f };
-    float bridgeShapeT1UpperHz_ { 0.0f };
     // Motion plus total/body loads, each in heave and normalized rock.
     // Unlike acoustic histories these never re-prime at a note boundary.
     std::array<FixedDerivative, 6> bridgePowerDerivatives_ {};
@@ -2241,12 +2166,10 @@ private:
     std::array<float, piezoPipelineSamples> micDelayMono_ {};
     int micDelayIndex_ { 0 };
     // The piezo chain (renderPiezo). Each string presses on its own stretch
-    // of the element at its own sensitivity; the weighted sums below mirror
+    // of the element at its own sensitivity; the weighted sums mirror
     // the junction's, and like its port they are held while no string is
     // summed.
     std::array<float, stringCount> piezoStringWeights_ {};
-    float lastPiezoImpedanceSum_ { 0.0f };
-    float lastPiezoImpedanceMoment_ { 0.0f };
     float lastPiezoWave_ { 0.0f };
     float lastPiezoForce_ { 0.0f };
     float piezoSaddleAnchor_ {}, piezoSaddleMaximum_ {};
@@ -2317,7 +2240,7 @@ private:
     // Medium and large modal banks, room buffers, lookup tables and voices_.
     BridgeLoad bridgeLoad_ {};
     BridgeLoad fadingBridgeLoad_ {};
-    mutable BridgeMobilityTable bridgeMobilityTable_ {};
+    BridgeMobilityTable bridgeMobilityTable_ {};
     // What renderBody runs: the two banks as BodyBank lanes, with their states.
     BodyBank bodyBank_ {}, fadingBodyBank_ {};
     std::array<PiezoSaddleFilter, piezoSaddleBankSize> piezoSaddleBank_ {};
@@ -2336,9 +2259,11 @@ private:
     std::array<BodyConfiguration, 12> bodyConfigurations_ {};
     // Whether any of the twelve sounds a BodyBank group of four modes.
     std::array<bool, BodyBank::groups> bodyGroupsHeard_ {};
-    std::array<std::array<protocodus::dsp::filters::AxialCellTable<128>, 2>, stringCount>
-        axialCellTables_ {};
     std::array<Voice, stringCount> voices_ {};
+    // Reuse interpolation offsets when the pitch holds. These are independent
+    // of the wave and can survive a string rewrite or a cleared voice.
+    using AxialCellTable = protocodus::dsp::filters::AxialCellTable<64>;
+    std::array<std::array<AxialCellTable, 2>, stringCount> axialCellTables_ {};
     // writePickRelease's two released waves at every sample of the loop.
     DelayHistory<maximumDelaySamples> pickReleaseDisplacement_ {};
     DelayHistory<maximumDelaySamples> pickReleaseVelocity_ {};

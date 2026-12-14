@@ -63,8 +63,8 @@ struct AculeleEngineTestAccess
                         return false;
                 if (loop.allpassY1 != 0.0f || loop.allpassY2 != 0.0f
                     || loop.lossFilter.state != 0.0f || loop.broadLossFilter.state != 0.0f
-                    || loop.bendingLossY1 != 0.0f || loop.bendingLossY2 != 0.0f
-                    || loop.constantLossY1 != 0.0f || loop.constantLossY2 != 0.0f
+                    || loop.bendingLossState.u1 != 0.0f || loop.bendingLossState.u2 != 0.0f
+                    || loop.constantLossState.u1 != 0.0f || loop.constantLossState.u2 != 0.0f
                     || !atRest(loop.dispersion) || !atRest(loop.secondDispersion)
                     || !atRest(loop.thirdDispersion)
                     || loop.gestureContact.memory != 0.0f)

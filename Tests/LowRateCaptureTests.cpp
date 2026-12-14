@@ -93,7 +93,8 @@ struct AculeleEngineTestAccess
 
     static bool roomFinite(const AculeleEngine& engine)
     {
-        return protocodus::dsp::reverbs::AcousticCaptureRoomTestAccess::stateFinite(engine.room_);
+        const auto& room = engine.room_;
+        return protocodus::dsp::reverbs::AcousticCaptureRoomTestAccess::stateFinite(room);
     }
 
     static bool roomExcited(const AculeleEngine& engine)

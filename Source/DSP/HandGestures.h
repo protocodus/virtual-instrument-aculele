@@ -26,6 +26,14 @@ constexpr protocodus::dsp::oscillators::ContactGestureProfile makeHandGesturePro
     profile.spreadSeconds = spacing;
     profile.impact = impact;
     profile.equalPulses = true;
+    profile.durationBase = 1.15f;
+    profile.durationVelScale = 0.25f;
+    profile.colourBase = 0.65f;
+    profile.colourVelScale = 0.50f;
+    profile.levelJitter = 0.15f;
+    profile.airJitter = 0.0f;
+    profile.armJitter = 0.014f;
+    profile.roundContactLength = false;
     return profile;
 }
 } // namespace detail

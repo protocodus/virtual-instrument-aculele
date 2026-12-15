@@ -108,7 +108,7 @@ struct AculeleEngineTestAccess
         {
             auto loop = std::make_unique<AculeleEngine::StringLoop>();
             loop->delay.fill(common);
-            loop->allpassY1 = loop->allpassY2 = common;
+            loop->thiranAllpass.y1 = loop->thiranAllpass.y2 = common;
             // Cross every integer anchor in both directions. H(1)=1 must
             // remain exact as the coefficients and line taps move together.
             for (int n = 0; n < 8192; ++n)
@@ -128,7 +128,7 @@ struct AculeleEngineTestAccess
                 plain->delay[i] = signal;
                 shifted->delay[i] = common + signal;
             }
-            shifted->allpassY1 = shifted->allpassY2 = common;
+            shifted->thiranAllpass.y1 = shifted->thiranAllpass.y2 = common;
             for (int n = 0; n < 8192; ++n)
             {
                 const float delay = 3.1f + 0.024f * n;
@@ -164,7 +164,7 @@ struct AculeleEngineTestAccess
                 float value = common;
                 for (auto& section : sections)
                 {
-                    value = section.process(value, a1, a2);
+                    value = section.Process(value, a1, a2);
                     changed += value != common;
                 }
             }
@@ -188,7 +188,7 @@ struct AculeleEngineTestAccess
                 {
                     auto loop = std::make_unique<AculeleEngine::StringLoop>(configured);
                     loop->delay.fill(common);
-                    loop->allpassY1 = loop->allpassY2 = common;
+                    loop->thiranAllpass.y1 = loop->thiranAllpass.y2 = common;
                     for (auto* section : { &loop->dispersion, &loop->secondDispersion,
                                            &loop->thirdDispersion })
                         section->x1 = section->x2 = section->y1 = section->y2 = common;
@@ -220,12 +220,12 @@ struct AculeleEngineTestAccess
                         }
                         float output = loop->readDelay(loop->currentDelay);
                         if (loop->thirdDispersionActive)
-                            output = loop->thirdDispersion.process(output,
+                            output = loop->thirdDispersion.Process(output,
                                 loop->thirdDispersionA1, loop->thirdDispersionA2);
                         if (loop->secondDispersionActive)
-                            output = loop->secondDispersion.process(output,
+                            output = loop->secondDispersion.Process(output,
                                 loop->secondDispersionA1, loop->secondDispersionA2);
-                        output = loop->dispersion.process(output,
+                        output = loop->dispersion.Process(output,
                             loop->dispersionA1, loop->dispersionA2);
                         changed += output != common;
                         loop->write(output);

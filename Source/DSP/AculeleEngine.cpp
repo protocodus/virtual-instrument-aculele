@@ -44,9 +44,6 @@
 
 #include <algorithm>
 #include <cassert>
-#if !defined(PH_LIBCPP_NO_LONG_DOUBLE_MATH)
-#include <cmath>
-#endif
 #include <limits>
 
 // Keeps a rarely taken path's body out of the per-sample loop that calls it,
@@ -2448,15 +2445,14 @@ void AculeleEngine::StringLoop::retireThirdDispersion() noexcept
 
 void AculeleEngine::StringLoop::resetFilterStates() noexcept
 {
-    allpassY1 = 0.0;
-    allpassY2 = 0.0;
+    thiranAllpass.Reset();
     broadLossFilter.reset();
     lossFilter.reset();
     bendingLossState.Reset();
     constantLossState.Reset();
-    dispersion.reset();
-    secondDispersion.reset();
-    thirdDispersion.reset();
+    dispersion.Reset();
+    secondDispersion.Reset();
+    thirdDispersion.Reset();
 }
 
 void AculeleEngine::StringLoop::reset() noexcept
@@ -2725,16 +2721,12 @@ ACULELE_FORCED_INLINE double AculeleEngine::StringLoop::readDelay(float samples)
     // transients in time-varying allpass fractional delay filters with
     // application to digital waveguide modeling", ICMC 1995, 327-334, which
     // for a line-read section is exactly this signal-valued state.
-    filters::Thiran2<double> thiran { 0.0, 0.0, allpassY1, allpassY2 };
-    const double output = thiran.ProcessTap(
+    return thiranAllpass.ProcessTap(
         static_cast<double>(s0),
         static_cast<double>(s1),
         static_cast<double>(s2),
         static_cast<double>(thiranFirst),
         static_cast<double>(thiranSecond));
-    allpassY2 = thiran.y2;
-    allpassY1 = thiran.y1;
-    return output;
 }
 ACULELE_FORCED_INLINE_END
 
@@ -2811,42 +2803,41 @@ void AculeleEngine::StringLoop::switchLeadingDispersion(
         };
         const double first = thiranFirst;
         const double second = thiranSecond;
-        double next = allpassY1;
-        double following = allpassY2;
+        double next = thiranAllpass.y1;
+        double following = thiranAllpass.y2;
         if (whole >= 2)
         {
-            filters::Thiran2<double> thiran { 0.0, 0.0, allpassY1, allpassY2 };
-            next = thiran.ProcessTap(static_cast<double>(at(whole)),
-                                     static_cast<double>(at(whole + 1)),
-                                     static_cast<double>(at(whole + 2)),
-                                     first, second);
-            following = thiran.ProcessTap(static_cast<double>(at(whole - 1)),
-                                          static_cast<double>(at(whole)),
-                                          static_cast<double>(at(whole + 1)),
-                                          first, second);
+            const double prevY1 = thiranAllpass.y1;
+            const double prevY2 = thiranAllpass.y2;
+            next = thiranAllpass.ProcessTap(static_cast<double>(at(whole)),
+                                            static_cast<double>(at(whole + 1)),
+                                            static_cast<double>(at(whole + 2)),
+                                            first, second);
+            following = thiranAllpass.ProcessTap(static_cast<double>(at(whole - 1)),
+                                                 static_cast<double>(at(whole)),
+                                                 static_cast<double>(at(whole + 1)),
+                                                 first, second);
             section.x1 = following;
             section.x2 = next;
-            section.y1 = allpassY1;
-            section.y2 = allpassY2;
-            allpassY1 = thiran.y1;
-            allpassY2 = thiran.y2;
+            section.y1 = prevY1;
+            section.y2 = prevY2;
         }
         else
         {
             section.x1 = following;
             section.x2 = next;
-            section.y1 = allpassY1;
-            section.y2 = allpassY2;
-            allpassY1 = following;
-            allpassY2 = next;
+            section.y1 = next;
+            section.y2 = following;
+            thiranAllpass.y1 = following;
+            thiranAllpass.y2 = next;
         }
         setCurrentDelay(currentDelay - 2.0f);
     }
     else
     {
-        allpassY1 = section.y1;
-        allpassY2 = section.y2;
-        section.reset();
+        thiranAllpass.y1 = section.y1;
+        thiranAllpass.y2 = section.y2;
+        section.Reset();
         setCurrentDelay(currentDelay + 2.0f);
     }
 }
@@ -2993,10 +2984,10 @@ ACULELE_FORCED_INLINE float AculeleEngine::StringLoop::advance(float delaySmooth
         advanceIntrinsicCoefficients();
     double delayed = advanceDelayAndRead(delaySmoothing);
     if (thirdDispersionActive)
-        delayed = thirdDispersion.process(delayed, thirdDispersionA1,
+        delayed = thirdDispersion.Process(delayed, thirdDispersionA1,
                                           thirdDispersionA2);
     if (secondDispersionActive)
-        delayed = secondDispersion.process(delayed, secondDispersionA1,
+        delayed = secondDispersion.Process(delayed, secondDispersionA1,
                                            secondDispersionA2);
     thirdDispersionZeroHistory = thirdDispersionRetiring
         && intrinsicCoefficientSamples == 0 && thirdDispersionA1 == 0.0f
@@ -3018,7 +3009,7 @@ ACULELE_FORCED_INLINE float AculeleEngine::StringLoop::advance(float delaySmooth
     const double low = lossFilter.process(reflected, lowpassCoefficient);
     reflected += static_cast<double>(highLossMix) * (low - reflected);
     reflected = applyIntrinsicLoss(reflected);
-    reflected = dispersion.process(reflected, dispersionA1, dispersionA2);
+    reflected = dispersion.Process(reflected, dispersionA1, dispersionA2);
     advanceReleaseGain(releaseGain);
     return static_cast<float>(reflected * static_cast<double>(loopGain)
                               * static_cast<double>(appliedReleaseGain));
@@ -3159,10 +3150,10 @@ void AculeleEngine::StringLoop::warmSections(const float* reads,
     {
         double delayed = static_cast<double>(reads[index]);
         if (thirdDispersionActive)
-            delayed = thirdDispersion.process(delayed, thirdDispersionA1,
+            delayed = thirdDispersion.Process(delayed, thirdDispersionA1,
                                               thirdDispersionA2);
         if (secondDispersionActive)
-            delayed = secondDispersion.process(delayed, secondDispersionA1,
+            delayed = secondDispersion.Process(delayed, secondDispersionA1,
                                                secondDispersionA2);
         double reflected = delayed;
         if (broadLossMix != 0.0f)
@@ -3174,12 +3165,12 @@ void AculeleEngine::StringLoop::warmSections(const float* reads,
         // on the first advance() and discard what is warmed here, so it
         // seeds now, as advance() does, from the first wave it meets.
         reflected = applyIntrinsicLoss(reflected);
-        dispersion.process(reflected, dispersionA1, dispersionA2);
+        dispersion.Process(reflected, dispersionA1, dispersionA2);
     }
     if (count >= 2)
     {
-        allpassY2 = static_cast<double>(reads[count - 2]);
-        allpassY1 = static_cast<double>(reads[count - 1]);
+        thiranAllpass.y2 = static_cast<double>(reads[count - 2]);
+        thiranAllpass.y1 = static_cast<double>(reads[count - 1]);
     }
 }
 
@@ -3188,8 +3179,8 @@ void AculeleEngine::StringLoop::addSectionStates(const StringLoop& other,
 {
     const double g = static_cast<double>(gain);
     const auto add = [g] (double& to, double from) { to += g * from; };
-    add(allpassY1, other.allpassY1);
-    add(allpassY2, other.allpassY2);
+    add(thiranAllpass.y1, other.thiranAllpass.y1);
+    add(thiranAllpass.y2, other.thiranAllpass.y2);
     add(broadLossFilter.state, other.broadLossFilter.state);
     add(broadLossFilter.previousInput, other.broadLossFilter.previousInput);
     add(lossFilter.state, other.lossFilter.state);
@@ -3829,8 +3820,8 @@ void AculeleEngine::scaleStoredWaves(Voice& voice, float gain) noexcept
             loss->u1 *= g;
             loss->u2 *= g;
         }
-        loop.allpassY1 *= g;
-        loop.allpassY2 *= g;
+        loop.thiranAllpass.y1 *= g;
+        loop.thiranAllpass.y2 *= g;
         for (auto* filter : { &loop.broadLossFilter, &loop.lossFilter })
         {
             filter->state *= g;
@@ -7414,37 +7405,15 @@ void AculeleEngine::updateReleaseJoinWindow(Voice& voice) noexcept
     // integer duration into an extra sample (e.g. 4425 + 2e-13). Only remove
     // numerical residue near a positive integer: a genuinely sub-sample
     // positive interval still rounds up to one, even at DBL_MAX tempo.
-#if defined(PH_LIBCPP_NO_LONG_DOUBLE_MATH)
-    // Jukebox represents both types with binary64 precision but exposes
-    // only double math overloads. These casts lose no precision there;
-    // desktop targets retain their wider long-double calculation below.
-    // The SDK's analyzer impersonates __phdsp__ on an x86 desktop target
-    // with wider long double. Enforce this on actual DSP compilation.
-#if !defined(__clang_analyzer__)
-    static_assert(std::numeric_limits<long double>::digits == std::numeric_limits<double>::digits
-        && std::numeric_limits<long double>::max_exponent == std::numeric_limits<double>::max_exponent
-        && std::numeric_limits<long double>::min_exponent == std::numeric_limits<double>::min_exponent,
-        "Restricted math needs identical double and long-double precision");
-#endif
     const long double nearest = math::Round(static_cast<double>(duration));
-#else
-    const long double nearest = std::round(duration);
-#endif
     const long double tolerance = std::min(0.125L,
         8.0L * std::numeric_limits<double>::epsilon() * std::max(1.0L, duration));
-#if defined(PH_LIBCPP_NO_LONG_DOUBLE_MATH)
     const long double residue = math::Abs(static_cast<double>(duration - nearest));
-#else
-    const long double residue = std::abs(duration - nearest);
-#endif
     if (nearest >= 1.0L && residue <= tolerance)
         duration = nearest;
-#if defined(PH_LIBCPP_NO_LONG_DOUBLE_MATH)
-    const long double samples = math::Ceil(static_cast<double>(duration));
-#else
-    const long double samples = std::ceil(duration);
-#endif
-    voice.releaseJoinWindowSamples = static_cast<std::uint64_t>(samples);
+    const double samples = math::Ceil(static_cast<double>(duration));
+    voice.releaseJoinWindowSamples = samples >= 18446744073709551616.0
+        ? maximum : static_cast<std::uint64_t>(samples);
 }
 
 void AculeleEngine::processPendingRelease(Voice& voice, int stringIndex) noexcept
@@ -7965,17 +7934,16 @@ void AculeleEngine::warmLoopFromPeriodicChange(StringLoop& loop, int length,
                                  first, second);
     for (int sample = length; sample <= whole + 1; ++sample)
         lineAt(sample) = history(sample);
-    double y1 = 0.0;
-    double y2 = 0.0;
+    filters::Thiran2<double> thiran {};
     for (int ago = 2 * n; ago >= 1; --ago)
     {
         const int tap = whole - 1 + ago;
         // Warm the same DC-exact double-precision recurrence the live readDelay uses.
-        const double output = static_cast<double>(history(tap + 2))
-            + first * (static_cast<double>(history(tap + 1)) - y1)
-            + second * (static_cast<double>(history(tap)) - y2);
-        y2 = y1;
-        y1 = output;
+        const double output = thiran.ProcessTap(
+            static_cast<double>(history(tap)),
+            static_cast<double>(history(tap + 1)),
+            static_cast<double>(history(tap + 2)),
+            first, second);
         if (ago <= n)
             reads[n - ago] = static_cast<float>(output);
     }

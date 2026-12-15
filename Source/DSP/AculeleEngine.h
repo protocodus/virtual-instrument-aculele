@@ -791,19 +791,11 @@ private:
     using OnePole = OnePoleState<float>;
     using StringLossShelf = OnePoleState<double>;
 
-    struct SecondOrderAllpass : protocodus::dsp::filters::SecondOrderAllpass<double>
-    {
-        double process(double input, float a1, float a2) noexcept
-        {
-            // H(1)=1: a constant travelling potential is an arbitrary
-            // displacement reference, even while dispersion is retuned.
-            // The inherited difference form keeps that invariant exact in
-            // double precision, and its < 1e-100 state flush prevents feedback
-            // subnormals.
-            return Process(input, static_cast<double>(a1), static_cast<double>(a2));
-        }
-        void reset() noexcept { Reset(); }
-    };
+    // H(1)=1: a constant travelling potential is an arbitrary displacement
+    // reference, even while dispersion is retuned. The difference form keeps
+    // that invariant exact in double precision, and its < 1e-100 state flush
+    // prevents feedback subnormals.
+    using SecondOrderAllpass = protocodus::dsp::filters::SecondOrderAllpass<double>;
 
     // Differences span one 48 kHz reference period. A release only shifts
     // the wave level. A construction step must preserve the preceding slope
@@ -899,8 +891,7 @@ private:
         SecondOrderAllpass secondDispersion {};
         SecondOrderAllpass thirdDispersion {};
         // The fractional-delay allpass's state: its two previous outputs.
-        double allpassY1 { 0.0 };
-        double allpassY2 { 0.0 };
+        protocodus::dsp::filters::Thiran2<double> thiranAllpass {};
         // Its coefficients for the last fraction read: once a delay has
         // slewed to its target the fraction repeats, and the two double
         // divisions that design it give the same coefficients again.

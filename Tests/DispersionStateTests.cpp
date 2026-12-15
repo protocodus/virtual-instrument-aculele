@@ -258,11 +258,11 @@ void warmAndAdd()
     auto manual = makeLoop(true, true);
     for (double x : sum)
     {
-        x = manual->thirdDispersion.process(x, manual->thirdDispersionA1,
+        x = manual->thirdDispersion.Process(x, manual->thirdDispersionA1,
                                               manual->thirdDispersionA2);
-        x = manual->secondDispersion.process(x, manual->secondDispersionA1,
+        x = manual->secondDispersion.Process(x, manual->secondDispersionA1,
                                                manual->secondDispersionA2);
-        manual->dispersion.process(x, manual->dispersionA1, manual->dispersionA2);
+        manual->dispersion.Process(x, manual->dispersionA1, manual->dispersionA2);
     }
     auto warmed = makeLoop(true, true);
     warmed->warmSections(sum.data(), static_cast<int>(sum.size()));

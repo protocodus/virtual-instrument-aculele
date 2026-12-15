@@ -61,7 +61,7 @@ struct AculeleEngineTestAccess
                 for (std::size_t index = 0; index < loop.delay.size(); ++index)
                     if (loop.delay[index] != 0.0f)
                         return false;
-                if (loop.allpassY1 != 0.0f || loop.allpassY2 != 0.0f
+                if (loop.thiranAllpass.y1 != 0.0 || loop.thiranAllpass.y2 != 0.0
                     || loop.lossFilter.state != 0.0f || loop.broadLossFilter.state != 0.0f
                     || loop.bendingLossState.u1 != 0.0f || loop.bendingLossState.u2 != 0.0f
                     || loop.constantLossState.u1 != 0.0f || loop.constantLossState.u2 != 0.0f

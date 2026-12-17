@@ -2,6 +2,7 @@
 #include "ProtocodusDSP/Math/Builtins.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <limits>
 
 namespace aculele
@@ -458,19 +459,12 @@ void Performer::rememberStroke(std::int64_t strokeSample, std::int64_t interval,
 bool Performer::liftChord(const std::array<int, AculeleEngine::stringCount>& chord,
                           int count, int channel) noexcept
 {
-    const auto movedCount = [](unsigned lift)
-    {
-        int moved = 0;
-        for (; lift != 0u; lift &= lift - 1u)
-            ++moved;
-        return moved;
-    };
     // chord runs from its highest note down; bit i of a lift is its i-th
     // lowest, so of lifts that move as many notes the lower come first.
     for (int moved = 1; moved < count; ++moved)
         for (unsigned lift = 1u; lift < (1u << count); ++lift)
         {
-            if (movedCount(lift) != moved)
+            if (protocodus::dsp::math::PopCount32(static_cast<std::uint32_t>(lift)) != moved)
                 continue;
             auto lifted = chord;
             bool playable = true;

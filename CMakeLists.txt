@@ -24,8 +24,8 @@ if(ACULELE_ENABLE_SANITIZERS)
     if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
         message(FATAL_ERROR "ACULELE_ENABLE_SANITIZERS needs Clang or GCC")
     endif()
-    add_compile_options(-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
-    add_link_options(-fsanitize=address,undefined)
+    add_compile_options(-fsanitize=address,undefined,float-cast-overflow -fno-sanitize-recover=all -fno-omit-frame-pointer)
+    add_link_options(-fsanitize=address,undefined,float-cast-overflow)
 endif()
 
 include(CTest)
@@ -61,7 +61,7 @@ if(NOT MSVC)
     target_link_libraries(AculeleDSPCxx17 PUBLIC Protocodus::DSP)
     set_target_properties(AculeleDSPCxx17 PROPERTIES
         CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
-    target_compile_options(AculeleDSPCxx17 PRIVATE -Wall -Wextra -Werror)
+    target_compile_options(AculeleDSPCxx17 PRIVATE -Wall -Wextra -Werror -fno-builtin -fno-exceptions -fno-rtti)
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         # Jukebox phdsp64 guarantees only 8-byte heap alignment with no aligned new.
         target_compile_options(AculeleDSPCxx17 PRIVATE

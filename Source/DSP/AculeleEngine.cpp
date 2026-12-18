@@ -3396,6 +3396,7 @@ void AculeleEngine::reset() noexcept
     handGestures_.restart();
     pluckWoodyGestures_.Reset(woodyAttackGestureSeed);
     resetSoundState();
+    dampHold_ = false;
     palmMute_ = targetPalmMute_;
     pitchBendSemitones_.fill(0.0f);
     mpeTimbre_.fill(-1.0f);
@@ -3523,6 +3524,7 @@ void AculeleEngine::resetSoundState() noexcept
     room_.Reset();
     for (auto& voice : voices_)
     {
+        voice.muteIdleDamping = 1.0f;
         voice.stringAxialForce.clear();
         voice.instantSlopeEnergy = 0.0f;
         voice.tensionBloomScale = 0.0f;
@@ -9881,6 +9883,8 @@ void AculeleEngine::firePluck(Voice& voice, int stringIndex) noexcept
     {
         // The pluck's own release state is the finger's from the start.
         beginMutedStroke(voice);
+        if (dampHold_)
+            dampVoice(voice, 0.055f, false);
         return;
     }
     if (voice.releaseAfterPluck)
@@ -9891,6 +9895,8 @@ void AculeleEngine::firePluck(Voice& voice, int stringIndex) noexcept
         if (immediate && !voice.pedalHeld)
             beginRelease(voice, stringIndex);
     }
+    if (dampHold_)
+        dampVoice(voice, 0.055f, false);
 }
 
 int AculeleEngine::strumDelaySamples(int stringRank, float velocity,
@@ -10537,6 +10543,70 @@ void AculeleEngine::allSoundOff(int midiChannel) noexcept
     }
 }
 
+void AculeleEngine::dampVoice(Voice& voice, float seconds,
+                              bool cancelPending) noexcept
+{
+    // Let a pluck already in flight run under the hand loss. Cancel a
+    // strum member the pick has yet to reach, including a held repluck.
+    voice.pluckDelay = 0;
+    voice.repluckPending = false;
+    voice.repluckContactPending = false;
+    voice.releaseAfterPluck = false;
+    voice.pedalHeldAtKeyUp = false;
+    voice.pedalReleasedBeforePluck = false;
+    voice.heldShapeOwners = 0u;
+    voice.ownerCount = 0;
+    freezeMemberPitchBend(voice);
+    voice.keyDown = false;
+    voice.pedalHeld = false;
+    voice.releaseJoinPending = false;
+    voice.releaseJoinRemainingBeats = 0.0;
+    voice.releaseVelocity = -1.0f;
+    if (cancelPending && voice.contactTravelEnabled)
+        voice.excitationEnvelope = 0.0f;
+    voice.releaseSeconds = voice.releaseSeconds > 0.0f
+        ? std::min(seconds, voice.releaseSeconds) : seconds;
+    voice.releaseDamping = handDamping(voice.releaseSeconds, loopFundamental(voice));
+    const int handBack = static_cast<int>((voice.releaseSeconds + 0.055f) * sampleRate_);
+    voice.returnSamples = voice.returnSamples > 0
+        ? std::min(handBack, voice.returnSamples) : handBack;
+    if (voice.tailActive)
+    {
+        const float tailFrequency = voice.tailHandFrequency > 0.0f
+            ? voice.tailHandFrequency : loopFundamental(voice);
+        voice.tailDamping = std::min(
+            voice.tailDamping, handDamping(seconds, tailFrequency));
+    }
+    beginGestureDamping(voice);
+}
+
+void AculeleEngine::dampAllStrings(float seconds) noexcept
+{
+    muteIdleSamples_ = static_cast<int>(0.16 * sampleRate_);
+    anticipations_.fill({});
+    hand_.fill({});
+    for (auto& voice : voices_)
+    {
+        voice.muteIdleDamping = handDamping(seconds, tunedMidiFrequency(voice.openMidi));
+        if (voice.played)
+            dampVoice(voice, seconds, true);
+    }
+}
+
+void AculeleEngine::setDampHold(bool hold) noexcept
+{
+    if (dampHold_ == hold)
+        return;
+    dampHold_ = hold;
+    if (!prepared_)
+        return;
+    if (hold)
+        dampAllStrings(0.055f);
+    else
+        muteIdleSamples_ = std::min(muteIdleSamples_,
+                                    static_cast<int>(0.02 * sampleRate_));
+}
+
 void AculeleEngine::playHandGesture(HandGesture gesture, float velocity, int midiChannel) noexcept
 {
     if (!prepared_ || midiChannel < 1 || midiChannel > midiChannelCount
@@ -10554,41 +10624,7 @@ void AculeleEngine::playHandGesture(HandGesture gesture, float velocity, int mid
     // little longer. The existing body, room, and fast repluck tails ring
     // through; the hand dissipates energy only at the string loops.
     const float seconds = 0.082f - 0.037f * clamp(velocity, 0.0f, 1.0f);
-    muteIdleSamples_ = static_cast<int>(0.16 * sampleRate_);
-    anticipations_.fill({});
-    hand_.fill({});
-    for (auto& voice : voices_)
-    {
-        voice.muteIdleDamping = handDamping(seconds, tunedMidiFrequency(voice.openMidi));
-        if (!voice.played)
-            continue;
-
-        // Let a pluck already in flight run under the hand loss. Cancel a
-        // strum member the pick has yet to reach, including a held repluck.
-        voice.pluckDelay = 0;
-        voice.repluckPending = false;
-        voice.repluckContactPending = false;
-        voice.releaseAfterPluck = false;
-        voice.pedalHeldAtKeyUp = false;
-        voice.pedalReleasedBeforePluck = false;
-        voice.heldShapeOwners = 0u;
-        voice.ownerCount = 0;
-        freezeMemberPitchBend(voice);
-        voice.keyDown = false;
-        voice.pedalHeld = false;
-        voice.releaseJoinPending = false;
-        voice.releaseJoinRemainingBeats = 0.0;
-        voice.releaseVelocity = -1.0f;
-        if (voice.contactTravelEnabled)
-            voice.excitationEnvelope = 0.0f;
-        voice.releaseSeconds = voice.releaseSeconds > 0.0f
-            ? std::min(seconds, voice.releaseSeconds) : seconds;
-        voice.releaseDamping = handDamping(voice.releaseSeconds, loopFundamental(voice));
-        const int handBack = static_cast<int>((voice.releaseSeconds + 0.055f) * sampleRate_);
-        voice.returnSamples = voice.returnSamples > 0
-            ? std::min(handBack, voice.returnSamples) : handBack;
-        beginGestureDamping(voice);
-    }
+    dampAllStrings(seconds);
 }
 
 void AculeleEngine::setPalmMutePressure(float pressure) noexcept
@@ -12282,8 +12318,8 @@ void AculeleEngine::process(float* left, float* right, const OutputBuses& buses,
         SaddleDrive saddle {};
         float axialBodyForce = 0.0f, axialBodyMoment = 0.0f, axialPiezoForce = 0.0f;
         const float saddleHeight = saddleHeightRatio();
-        const bool muteIdleStrings = muteIdleSamples_ > 0;
-        if (muteIdleStrings)
+        const bool muteIdleStrings = dampHold_ || muteIdleSamples_ > 0;
+        if (muteIdleSamples_ > 0)
             --muteIdleSamples_;
         for (int string = 0; string < stringCount; ++string)
         {

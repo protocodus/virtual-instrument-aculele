@@ -118,8 +118,10 @@ void Performer::prepare(double sampleRate, int maximumBlockSize)
     rpnStates_.fill(RpnState {});
     vibratoChannel_ = 0;
     keyswitchSustain_ = false;
+    keyswitchDamp_ = false;
     engine_.prepare(sampleRate, maximumBlockSize);
     engine_.setSustainHold(panelSustainHold_);
+    engine_.setDampHold(panelDampHold_);
     // The engine's own rate, which it sanitised: the strum rest and the
     // gathering window then keep time with it at any rate a host passes.
     sampleRate_ = engine_.sampleRate();
@@ -161,6 +163,18 @@ void Performer::setKeyswitchSustain(bool hold) noexcept
     keyswitchSustain_ = hold;
     engine_.setSustainHold(panelSustainHold_ || keyswitchSustain_);
     updatePendingSustain();
+}
+
+void Performer::setDampHold(bool hold) noexcept
+{
+    panelDampHold_ = hold;
+    engine_.setDampHold(panelDampHold_ || keyswitchDamp_);
+}
+
+void Performer::setKeyswitchDamp(bool hold) noexcept
+{
+    keyswitchDamp_ = hold;
+    engine_.setDampHold(panelDampHold_ || keyswitchDamp_);
 }
 
 bool Performer::isSustainActive() const noexcept
@@ -235,8 +249,10 @@ void Performer::reset() noexcept
     rpnStates_.fill(RpnState {});
     vibratoChannel_ = 0;
     keyswitchSustain_ = false;
+    keyswitchDamp_ = false;
     engine_.reset();
     engine_.setSustainHold(panelSustainHold_);
+    engine_.setDampHold(panelDampHold_);
     lastStrokeSample_ = -1;
     sixteenthSwingSample_ = -1;
     nextUpstroke_ = false;
@@ -1058,9 +1074,11 @@ bool Performer::handleEvent(int eventSample, const std::uint8_t* data,
         const int note = static_cast<int>(data[1] & 0x7fu);
         if (note == keyswitchChuck)
             chuck_ = positiveNoteOn;
+        else if (note == keyswitchDamp)
+            setKeyswitchDamp(positiveNoteOn);
         else if (positiveNoteOn)
         {
-            if (note == keyswitchSustain)
+            if (note == keyswitchSustain || note == keyswitchUniversalSustain)
                 setKeyswitchSustain(!keyswitchSustain_);
             else if (isHandGesture(note))
             {

@@ -512,6 +512,10 @@ public:
     // channel layout; off is an exact no-op.
     void setSustainHold(bool hold) noexcept;
     [[nodiscard]] bool isSustainHeld() const noexcept { return sustainHold_; }
+    // Momentary multi-string hand choke: pressing damps all ringing and
+    // sustained strings cleanly without triggering hand-contact noise.
+    void setDampHold(bool hold) noexcept;
+    [[nodiscard]] bool isDampHeld() const noexcept { return dampHold_; }
     // Continuous bridge-hand damping, 0 open to 1 fully muted. Exposed as a
     // controller rather than a panel control: it is a playing pressure, and
     // zero is an exact no-op.
@@ -1754,6 +1758,8 @@ private:
                     bool sustained, float releaseVelocity = -1.0f,
                     bool immediateRelease = false) noexcept;
     void captureTail(Voice& voice) noexcept;
+    void dampVoice(Voice& voice, float t60Seconds, bool cancelPending) noexcept;
+    void dampAllStrings(float t60Seconds) noexcept;
     // Remove the contact-coupled static displacement from a retained wave.
     // Orthogonal in the sampled delay-line slope norm; filter memories and
     // already emitted travelling contact waves remain unchanged.
@@ -2132,6 +2138,7 @@ private:
     float targetPalmMute_ { 0.0f };
     float palmMuteSmoothing_ { 0.5f };
     int muteIdleSamples_ {};
+    bool dampHold_ { false };
     int idleQuietSamples_ { 0 };
     bool idleFlushed_ { true };
     // The last flush left held strings where they were.

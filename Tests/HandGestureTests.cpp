@@ -220,6 +220,41 @@ void scheduledNotes()
     render(*player, { { 0, 0x90, 64, 100 }, { 0, 0x90, Performer::keyswitchMuteStrings, 100 } }, 6000);
     check(engine.heldString(64, 1) >= 0, "same-sample notes start after mute regardless of event order");
 }
+
+void universalSustainAndDamp()
+{
+    auto player = std::make_unique<Performer>();
+    player->prepare(48000.0, 256);
+
+    const auto silent = render(*player, {
+        { 0, 0x90, Performer::keyswitchUniversalSustain, 100 },
+        { 10, 0x80, Performer::keyswitchUniversalSustain, 64 },
+        { 20, 0x90, Performer::keyswitchDamp, 100 },
+        { 30, 0x80, Performer::keyswitchDamp, 64 }
+    }, 2400);
+    check(player->isSustainActive(), "G-1 did not toggle sustain on");
+    double peak = 0.0;
+    for (float s : silent.left) peak = std::max(peak, static_cast<double>(std::abs(s)));
+    for (float s : silent.right) peak = std::max(peak, static_cast<double>(std::abs(s)));
+    check(peak == 0.0, "G-1 or G#-1 sounded on an idle ukulele");
+
+    // Chord held by G-1 sustain rings; G#-1 damps it silently and lifts on Note Off.
+    const auto ringing = render(*player, {
+        { 0, 0x90, 60, 100 }, { 1, 0x90, 64, 100 }, { 2, 0x90, 67, 100 },
+        { 500, 0x80, 60, 64 }, { 501, 0x80, 64, 64 }, { 502, 0x80, 67, 64 }
+    }, 12000);
+    const double heldRms = rms(ringing.left, 7200, 12000);
+    check(heldRms > 1.0e-3, "sustained chord did not ring");
+
+    const auto damped = render(*player, { { 0, 0x90, Performer::keyswitchDamp, 100 } }, 12000);
+    check(player->isHoldingDamp() && rms(damped.left, 8000, 12000) < heldRms * 0.05,
+          "G#-1 failed to damp sustained ukulele strings");
+
+    render(*player, { { 0, 0x80, Performer::keyswitchDamp, 64 }, { 64, 0x90, 69, 100 } }, 8000);
+    const auto afterLift = render(*player, {}, 4000);
+    check(!player->isHoldingDamp() && rms(afterLift.left, 0, 4000) > heldRms * 0.2,
+          "releasing G#-1 did not lift the damping hand");
+}
 } // namespace
 
 int main()
@@ -228,5 +263,6 @@ int main()
     stopsAllStrings();
     connectedFingers();
     scheduledNotes();
+    universalSustainAndDamp();
     return failures == 0 ? 0 : 1;
 }

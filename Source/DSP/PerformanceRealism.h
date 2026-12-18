@@ -148,8 +148,9 @@ struct PerformanceRealism
     // Mechanism C: featherweight mahogany/koa ukulele neck bending admittance
     // (FretboardAdmittance) coupled to the strings and heel joint, plus early
     // 0.5-1 kHz finger/nail contact unloading impulse into the low-mid
-    // neck/body modes.
-    bool ukuleleNeckWoodyAttack { true };
+    // neck/body modes. Disabled by default so the candidate combines D + E + F
+    // (available for isolated ablation tests).
+    bool ukuleleNeckWoodyAttack { false };
     // Mechanism D: continuous-time flesh Thumb release (ContinuousPluckRelease
     // + wider flesh GaussianAperture), physical ~22-degree ukulele tie-bar
     // break angle, ~1.5 g ukulele bone saddle mass, and bonded PVDF film +

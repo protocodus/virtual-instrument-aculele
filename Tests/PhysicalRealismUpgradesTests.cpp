@@ -360,6 +360,34 @@ void testAdversarialAndMultiRateContracts()
     }
     std::puts("Adversarial and multi-rate stability contracts passed");
 }
+
+void testDefaultCandidateIsDEF()
+{
+    const aculele::PerformanceRealism def {};
+    expect(!def.ukuleleNeckWoodyAttack
+           && def.ukuleleFleshSaddlePvdf
+           && def.twoWayTensionBloom
+           && def.studioMicNearField,
+           "Default candidate PerformanceRealism must be D + E + F (C disabled)");
+
+    aculele::EngineParameters params;
+    params.shape = aculele::BodyShape::Concert;
+    params.bodyMaterial = aculele::BodyMaterial::Mahogany;
+    params.strings = aculele::StringMaterial::Nylon;
+    params.picking = aculele::PickingTechnique::Strum;
+    params.capture = aculele::CaptureType::StereoMic;
+    params.piezoMix = 0.25f;
+    params.room = 0.10f;
+    params.detune = 0.0f;
+
+    std::vector<float> busDefault, busDEF;
+    const std::vector<std::pair<int, float>> notes { { 60, 0.85f }, { 64, 0.85f }, { 67, 0.85f } };
+    const auto outDefault = renderNotes(params, def, notes, 0.25, 64, kRate, &busDefault);
+    const auto outDEF = renderNotes(params, realismFor(false, true, true, true), notes, 0.25, 64, kRate, &busDEF);
+    expect(rmsDiff(outDefault, outDEF) == 0.0 && rmsDiff(busDefault, busDEF) == 0.0,
+           "Default candidate engine must be bit-identical to D + E + F");
+    std::puts("Default candidate D + E + F identity contract passed");
+}
 } // namespace
 
 int main()
@@ -369,6 +397,7 @@ int main()
     testMechanismEBloomScalingAndPassivity();
     testMechanismFMicCapsulesAndPiezoIsolation();
     testAdversarialAndMultiRateContracts();
+    testDefaultCandidateIsDEF();
     if (gFailures == 0)
         std::puts("All PhysicalRealismUpgrades tests passed");
     return gFailures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;

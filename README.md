@@ -22,10 +22,11 @@ One demo per factory preset, all seven, each phrase written for what its preset 
 
 ## Version history
 
-### 0.4.77 — 2026-12-18 — ProtocodusDSP 58bc6e2 (v0.105.0+HEAD) pin & verification matrices
+### 1.0.0 — 2026-12-18 — 1.0.0 release, ProtocodusDSP 58bc6e2 (v0.105.0+HEAD) pin & verification matrices
 
-- Updated `External/ProtocodusDSP` to `58bc6e2` (`v0.105.0`+HEAD). Audited `Source/DSP/` against `bf28784..58bc6e2`: Aculele already uses the latest `ProtocodusDSP` primitives applicable to its plucked ukulele engine (`Thiran2::ProcessTap`, `SecondOrderAllpass` `ProcessPair`, `UnitDcState::TakePair`, `BridgeMobility`, `BridgeDesign`, `ForceMomentBank`, `MultirateCaptureRoom`, `PiezoPreamp`, `PiezoSaddle`, `WaveguideContact`, `WaveguideTravel`, `WaveguideArrivals`, `OutputStage`, `PopCount32`) with bit-identical audio output.
-- Verified full canonical matrices: Release CTest (37/37 PASS), Sanitizer CTest (`ASan+UBSan+float-cast-overflow`, `-fno-sanitize-recover=all`, 36/36 PASS), Scalar-lanes CTest (`-DPROTOCODUSDSP_SCALAR_LANES`, 37/37 PASS), freestanding `-fno-builtin` symbol/relocation gate (`arm64` + `x86_64`, default SIMD + scalar lanes, 12/12 PASS), `AculeleTuningTests` (`72/72` open strings within `-1.52..+1.76` cents), `AculeleNoteSurvey` (`412` notes within `[-2.25, +5.81]` cents), and `AculeleLevels` (`-8.77..-9.03 VU` across all 7 presets, `<= -1.50 dBFS` ceiling).
+- Bumped Aculele to `1.0.0` (folding in the unreleased `0.4.77` candidate with zero DSP algorithm changes and `External/ProtocodusDSP` pinned at `58bc6e2`, `v0.105.0`+HEAD).
+- Audited `Source/DSP/` against `bf28784..58bc6e2`: Aculele already uses the latest `ProtocodusDSP` primitives applicable to its plucked ukulele engine (`Thiran2::ProcessTap`, `SecondOrderAllpass` `ProcessPair`, `UnitDcState::TakePair`, `BridgeMobility`, `BridgeDesign`, `ForceMomentBank`, `MultirateCaptureRoom`, `PiezoPreamp`, `PiezoSaddle`, `WaveguideContact`, `WaveguideTravel`, `WaveguideArrivals`, `OutputStage`, `PopCount32`) with bit-identical audio output.
+- Verified canonical matrices: Release CTest (37/37 PASS), Sanitizer CTest (`ASan+UBSan+float-cast-overflow`, `-fno-sanitize-recover=all`, 36/36 PASS), Scalar-lanes CTest (`-DPROTOCODUSDSP_SCALAR_LANES`, 37/37 PASS), freestanding `-fno-builtin` symbol/relocation gate (`arm64` + `x86_64`, default SIMD + scalar lanes, 12/12 PASS), `AculeleTuningTests` (`72/72` open strings within `-1.52..+1.76` cents), `AculeleNoteSurvey` (`412` notes within `[-2.25, +5.81]` cents), and `AculeleLevels` (`-8.77..-9.03 VU` across all 7 presets, `<= -1.50 dBFS` ceiling).
 
 ### 0.4.76 — 2026-12-08 — ProtocodusDSP v0.26.0 helpers, BodyBank resting-tail stepping, and RoomAmbience parity
 

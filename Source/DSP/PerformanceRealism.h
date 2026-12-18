@@ -145,6 +145,26 @@ struct PerformanceRealism
     // change played with the keys overlapping is fretted around the old
     // chord, up the neck.
     bool chordChangeTakesHand { true };
+    // Mechanism C: featherweight mahogany/koa ukulele neck bending admittance
+    // (FretboardAdmittance) coupled to the strings and heel joint, plus early
+    // 0.5-1 kHz finger/nail contact unloading impulse into the low-mid
+    // neck/body modes.
+    bool ukuleleNeckWoodyAttack { true };
+    // Mechanism D: continuous-time flesh Thumb release (ContinuousPluckRelease
+    // + wider flesh GaussianAperture), physical ~22-degree ukulele tie-bar
+    // break angle, ~1.5 g ukulele bone saddle mass, and bonded PVDF film +
+    // OPA1642 charge amplifier on the Piezo sensor path.
+    bool ukuleleFleshSaddlePvdf { true };
+    // Mechanism E: two-way nonlinear transverse-axial string tension bloom
+    // coupling Kirchhoff-Carrier stretch reciprocally into loop stiffness via
+    // power-balanced SAV dynamics (SavNonlinearOscillator) scaled to nylon vs
+    // fluorocarbon EA / (2 T0 L^2).
+    bool twoWayTensionBloom { true };
+    // Mechanism F: studio condenser microphone capsules (Schoeps CMC 6 MK 4
+    // stereo pair, DPA 4006A mono omni), relative cardioid proximity shelf
+    // (ProximityMotion), and close-range rigid-sphere near-field diffraction
+    // cues (NearField) on the microphone capture paths.
+    bool studioMicNearField { true };
 };
 
 } // namespace aculele

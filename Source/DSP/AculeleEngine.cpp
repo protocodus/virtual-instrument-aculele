@@ -117,6 +117,11 @@ namespace filters = protocodus::dsp::filters;
 namespace pickups = protocodus::dsp::pickups;
 namespace modal = protocodus::dsp::modal;
 namespace control = protocodus::dsp::control;
+namespace circuits = protocodus::dsp::circuits;
+namespace oscillators = protocodus::dsp::oscillators;
+namespace physics = protocodus::dsp::physics;
+namespace microphones = protocodus::dsp::microphones;
+namespace spatial = protocodus::dsp::spatial;
 } // namespace
 } // namespace aculele
 
@@ -1414,13 +1419,53 @@ constexpr float saddleLeverArm(int stringIndex) noexcept
     return (13.3f / 21.6f) * (static_cast<float>(stringIndex) - 1.5f);
 }
 
-// The strings break over the saddle at an authored 12 degrees, Acustra's,
-// with equal tension either side, so a change dT in their tension presses
-// the saddle down by sin(12 deg) dT (Kemp, PLoS ONE 2023,
-// doi:10.1371/journal.pone.0292515, on how the break angle resolves tension
-// into down-force). The angle is typical of a guitar; no ukulele's is
-// published, and none was measured here.
-constexpr float breakAngleProjection = 0.2079116908f;
+// Legacy 12-degree guitar pin-bridge break angle (Acustra [sibling]) vs physical
+// ~22-degree ukulele tie-bar/slotted bridge break angle (~3.6 mm saddle crown
+// drop over ~8.9 mm tie-block setback -> atan(3.6/8.9) ~ 22 deg -> sin(22 deg)
+// = 0.3746065934 [estimate]; Kemp, PLoS ONE 2023, doi:10.1371/journal.pone.0292515
+// [reported] on break-angle resolution of tension into vertical saddle force).
+constexpr float guitarBreakAngleProjection = 0.2079116908f;  // [sibling] sin(12 deg)
+constexpr float ukuleleBreakAngleProjection = 0.3746065934f; // [estimate] sin(22 deg)
+
+// Featherweight mahogany/koa ukulele neck bending & heel resonances
+// (truss-rod-free ~100-130 g cantilever neck scaled from Fleischer 2001 guitar
+// in-situ neck measurements [reported] and Elie et al. Forum Acusticum 2011
+// ukulele structural mobility [reported] to shorter ~230-270 mm ukulele neck
+// overhang, bridging the 160-950 Hz neck-heel/upper-bout band).
+constexpr std::array<modal::NeckResonanceSpec, 4> ukuleleNeckSpecs {{
+    { 168.0, 14.0 }, // [estimate] mode 0: fundamental neck-body cantilever bending
+    { 420.0, 16.0 }, // [estimate] mode 1: 2nd neck-fingerboard bending (nut/heel)
+    { 685.0, 13.0 }, // [estimate] mode 2: heel-block / upper-bout woody bending (0.5-1 kHz attack band)
+    { 940.0, 12.0 }  // [estimate] mode 3: neck torsion + upper-fingerboard coupling
+}};
+
+// Modal heel-block reaction coupling gains into body heave force and rocking
+// moment (engine force units per unit modal velocity [estimate]).
+constexpr std::array<float, 4> ukuleleNeckHeelForceGains {{
+    0.08f, 0.16f, 0.32f, 0.22f
+}};
+constexpr std::array<float, 4> ukuleleNeckHeelMomentGains {{
+    0.022f, 0.045f, 0.090f, 0.115f
+}};
+
+// Spatial bearing coupling shape c_k (m/s per unit modal velocity; c_k^2 = peak
+// bearing conductance G_k in s/kg, bounded <= 0.0031 s/kg below Elie et al.'s
+// 0.009 s/kg rosewood bridge conductance [reported]) at normalized free-neck
+// coordinate xi in [0, 1] from 12th-fret heel joint (xi = 0) to nut (xi = 1).
+std::array<float, 4> ukuleleNeckPortShape(int stringIndex, float speakingLength,
+                                          float scaleLength) noexcept
+{
+    const float safeScale = std::max(scaleLength, 0.20f);
+    const float xi = std::clamp((speakingLength - 0.50f * safeScale)
+                                / (0.50f * safeScale), 0.0f, 1.0f);
+    const float arm = saddleLeverArm(stringIndex);
+    return {
+        0.044f * (0.20f + 0.80f * xi * xi), // [estimate] cantilever tip + heel compliance
+        0.042f * (0.22f + 0.78f * static_cast<float>(math::Sin(pi * (0.15f + 0.75f * xi)))), // [estimate] half-wave neck arch
+        0.056f * (0.35f + 0.65f * static_cast<float>(math::Abs(math::Sin(twoPi * (0.12f + 0.76f * xi))))), // [estimate] 685 Hz heel/fingerboard mode
+        0.042f * (0.30f + 0.55f * xi) * (0.68f + 0.42f * arm) // [estimate] 940 Hz torsional string-arm mode
+    };
+}
 
 // The plate conductance floor is one over-damped positive-real section. An
 // over-damped s/(s^2+2ds+w0^2) has real poles at w0^2/(2d) and 2d, so its
@@ -2226,6 +2271,7 @@ void AculeleEngine::restartRandomDraws() noexcept
         voice.fretWanderState = 0x1b873593u
             ^ (0xcc9e2d51u * static_cast<std::uint32_t>(string + 1));
     }
+    pluckWoodyGestures_.Restart(woodyAttackGestureSeed);
 }
 
 float AculeleEngine::clamp(float value, float low, float high) noexcept
@@ -2453,6 +2499,7 @@ void AculeleEngine::StringLoop::resetFilterStates() noexcept
     dispersion.Reset();
     secondDispersion.Reset();
     thirdDispersion.Reset();
+    tensionDelayMod = 0.0f;
 }
 
 void AculeleEngine::StringLoop::reset() noexcept
@@ -2902,7 +2949,9 @@ ACULELE_FORCED_INLINE double AculeleEngine::StringLoop::advanceDelayAndRead(
         currentDelay = static_cast<float>(delayProgress);
         delayProgressBits = math::BitsOf(currentDelay);
     }
-    return readDelay(currentDelay);
+    return readDelay(tensionDelayMod == 0.0f
+        ? currentDelay
+        : currentDelay + tensionDelayMod);
 }
 
 ACULELE_FORCED_INLINE void AculeleEngine::StringLoop::advanceReleaseGain(
@@ -3274,8 +3323,35 @@ void AculeleEngine::prepare(double sampleRate, int)
     releaseStepSamples_ = static_cast<int>(math::Ceil(0.4 * sampleRate_));
     preparePiezoSaddleBank();
     piezoPreamp_.Prepare(sampleRate_);
+    {
+        const circuits::ReferencePVDFPatch pvdfPatch {
+            PiezoDesign::pvdfPatchLengthMetres, PiezoDesign::pvdfPatchWidthMetres
+        };
+        circuits::ReferenceChargeAmp::Components pvdfParts {};
+        pvdfParts.feedbackCapacitance = PiezoDesign::pvdfFeedbackCap;
+        pvdfParts.feedbackResistance = PiezoDesign::pvdfFeedbackRes;
+        pvdfParts.cableCapacitance = PiezoDesign::pvdfCableCap;
+        pvdfChargeAmp_.Configure(sampleRate_, pvdfPatch, pvdfParts);
+        pvdfChargeAmp_.Reset();
+    }
     configurePiezoUnit();
     piezoStringWeights_ = PiezoDesign::stringWeights;
+    prepareNeckAdmittance();
+    // 4th-order (cascaded 2x TPT SVF) 680 Hz woody band shaper (exact 0 DC gain,
+    // -24 dB/oct skirts above 1 kHz so contact unloading stays strictly in 0.5-1 kHz).
+    woodySvfCoeffs_ = filters::TptSvfCoefficients<double>::FromFrequency(
+        680.0, 1.0 / 1.35, sampleRate_);
+    for (auto& stage : woodySvfStates_)
+        stage.fill(0.0);
+    // [estimate] 14 Hz sub-audible displacement integrator leak preventing static DC offset.
+    neckLeakPole_ = static_cast<float>(math::Exp(-twoPi * 14.0 / sampleRate_));
+    // [estimate] 18 Hz DC-blocking pole so mean stretch pitch glide stays owned by updateAttackPitch.
+    tensionBloomDcPole_ = static_cast<float>(math::Exp(-twoPi * 18.0 / sampleRate_));
+    // [estimate] Passive audio-rate fractional-delay slew bound |d(deltaD)/dt| <= 0.45 < 1.
+    tensionBloomSlew_ = 0.45f * sampleRateRatio_;
+    for (auto& voice : voices_)
+        voice.tensionBloomSav.Prepare(sampleRate_);
+    prepareStudioMicrophones();
     delaySmoothing_ = 1.0f - math::Exp(-1.0f
         / (0.006f * static_cast<float>(sampleRate_)));
     retuneSectionSamples_ = static_cast<int>(math::Ceil(0.030 * sampleRate_));
@@ -3318,6 +3394,7 @@ void AculeleEngine::reset() noexcept
 {
     restartRandomDraws();
     handGestures_.restart();
+    pluckWoodyGestures_.Reset(woodyAttackGestureSeed);
     resetSoundState();
     palmMute_ = targetPalmMute_;
     pitchBendSemitones_.fill(0.0f);
@@ -3427,6 +3504,14 @@ void AculeleEngine::resetSoundState() noexcept
     idleFlushed_ = true;
     idleFlushHeld_ = false;
     handGestures_.clear();
+    pluckWoodyGestures_.Clear();
+    for (auto& stage : woodySvfStates_)
+        stage.fill(0.0);
+    neckAdmittance_.Reset();
+    neckDisplacement_.fill(0.0f);
+    for (auto& derivative : neckVelocityDerivatives_)
+        derivative.Reset();
+    resetStudioMicrophones();
     muteIdleSamples_ = 0;
     resetPiezo();
     micDelayLeft_.fill(0.0f);
@@ -3439,6 +3524,14 @@ void AculeleEngine::resetSoundState() noexcept
     for (auto& voice : voices_)
     {
         voice.stringAxialForce.clear();
+        voice.instantSlopeEnergy = 0.0f;
+        voice.tensionBloomScale = 0.0f;
+        voice.tensionBloomSav.SetParameters(physics::SavOscillatorParams {});
+        voice.tensionBloomSav.Reset();
+        voice.tensionBloomDc = 0.0f;
+        voice.tensionBloomMod = 0.0f;
+        for (auto& loop : voice.loops)
+            loop.tensionDelayMod = 0.0f;
         voice.releaseStepAge = -1;
         voice.releaseStepRise = voice.releaseStepForce
             = voice.releaseStepLevel = voice.releaseStepHeld = 0.0f;
@@ -3627,6 +3720,8 @@ void AculeleEngine::setPerformanceRealism(
 {
     const bool bodyLoadingChanged = options.playerBodyLoading
         != performanceRealism_.playerBodyLoading;
+    const bool saddleChanged = options.ukuleleFleshSaddlePvdf
+        != performanceRealism_.ukuleleFleshSaddlePvdf;
     performanceRealism_ = options;
     if (bodyLoadingChanged)
         bodyConfigurationsReady_ = false;
@@ -3636,6 +3731,8 @@ void AculeleEngine::setPerformanceRealism(
     {
         if (bodyLoadingChanged)
             prepareBodyConfigurations();
+        if (saddleChanged)
+            preparePiezoSaddleBank();
         room_.Prepare(sampleRate_, performanceRealism_.directionalRoom,
                       performanceRealism_.roomRateConversion);
         reset();
@@ -5062,9 +5159,15 @@ AculeleEngine::restingStringModels() noexcept
             0.0, 0.0, highCoefficient, model.highMix, dispersion, model.bendingA1,
             model.bendingA2, model.constantA1, model.constantA2,
             static_cast<float>(constant.n1), model.constantN2));
-        model.delay = clamp(rawDelay - bridgePhaseDelay(bridgePortMobility(frequency, string), frequency, string),
-            3.0f, static_cast<float>(activeDelaySamples() - 3));
         model.impedance = stringImpedance(parameters_, string, notes[index]) * masterTuneRatio_;
+        const float restingNeckDelay = (bridgeCouplingEnabled_
+                                        && performanceRealism_.ukuleleNeckWoodyAttack)
+            ? neckPhaseDelaySamples(frequency, string, scaleLength, model.impedance)
+            : 0.0f;
+        model.delay = clamp(rawDelay
+            - bridgePhaseDelay(bridgePortMobility(frequency, string), frequency, string)
+            - restingNeckDelay,
+            3.0f, static_cast<float>(activeDelaySamples() - 3));
         const float fundamentalT60 = loss.fundamentalT60;
         const float desiredGain = HandLoss::PeriodGain(fundamentalT60, frequency);
         const float filterGain = LoopLoss::Magnitude<float>(omega, sampleRate_,
@@ -5732,11 +5835,17 @@ void AculeleEngine::configureVoice(Voice& voice, int stringIndex,
                                                        stringIndex);
     const float desiredPeriodGain = HandLoss::PeriodGain(fundamentalT60, frequency);
     const float unbentImpedance = stringImpedance(parameters_, stringIndex, voice.openMidi) * masterTuneRatio_;
+    const float bentPortImpedance = unbentImpedance
+        * math::Sqrt((bentTension / tension) / (1.0f
+            + (bentTension - tension) / std::max(axialRigidity, 1.0f)));
+    updateNeckPort(stringIndex, soundingLength, bentPortImpedance);
+    const float measuredNeckDelay = (bridgeCouplingEnabled_
+                                     && performanceRealism_.ukuleleNeckWoodyAttack)
+        ? neckPhaseDelaySamples(frequency, stringIndex, soundingLength, bentPortImpedance)
+        : 0.0f;
     const float nominalPeriodGain = HandLoss::PeriodGain(fundamentalT60, lossDesignFrequency);
     const float coupledDetune = coupledPolarisationDetune(
-        voice, stringIndex, unbentImpedance, unbentImpedance
-            * math::Sqrt((bentTension / tension) / (1.0f
-                + (bentTension - tension) / std::max(axialRigidity, 1.0f))),
+        voice, stringIndex, unbentImpedance, bentPortImpedance,
         lossDesignFrequency, nominalPeriodGain,
         nominalPeriodGain);
     const float filterGain = LoopLoss::Magnitude<float>(omega, sampleRate_,
@@ -5749,7 +5858,8 @@ void AculeleEngine::configureVoice(Voice& voice, int stringIndex,
         auto& loop = voice.loops[static_cast<std::size_t>(polarisation)];
         const float planeScale = polarisation == 0 ? normalPlaneDelayRatio : 1.0f;
         const float planeDelay = rawDelay * planeScale;
-        const float planeBridgeDelay = measuredBridgeDelay * planeScale;
+        const float planeNeckDelay = polarisation == 0 ? measuredNeckDelay : 0.0f;
+        const float planeBridgeDelay = measuredBridgeDelay * planeScale + planeNeckDelay;
         const float polarisationDelay = coupledDetune != 0.0f
             ? (planeDelay - planeBridgeDelay) * (1.0f + coupledDetune)
             : planeDelay - planeBridgeDelay;
@@ -6778,18 +6888,26 @@ void AculeleEngine::initialisePluck(Voice& voice, int stringIndex,
                                         referenceTau / releaseBoostLimit);
             const double bounded = math::Exp(-1.0 / tau);
             // The Thumb keeps its approved reference-normalised periodic
-            // wave, but the skin's roughness still cannot unload faster than
-            // this actual contact. Keep the finite time even when the two
-            // waveform poles cancel at the nominal full-force release.
+            // wave when ukuleleFleshSaddlePvdf is off; with Mechanism D active,
+            // flesh Thumb/pad strokes retain their full physical rolling slip
+            // time tau even at forte without dividing out referencePole.
             roughnessSlipPole = bounded;
-            if (bounded != referencePole
+            if (performanceRealism_.ukuleleFleshSaddlePvdf)
+            {
+                slipPole = bounded;
+                unslipPole = 0.0;
+                voice.releaseSlipPole = bounded;
+            }
+            else if (bounded != referencePole
                 || fullSoftSlip)
             {
                 slipPole = bounded;
                 unslipPole = referencePole;
+                voice.releaseSlipPole = unslipPole > 0.0 ? slipPole : 0.0;
             }
         }
-        voice.releaseSlipPole = unslipPole > 0.0 ? slipPole : 0.0;
+        if (!performanceRealism_.ukuleleFleshSaddlePvdf)
+            voice.releaseSlipPole = unslipPole > 0.0 ? slipPole : 0.0;
     }
     // The saddle's held force (releaseStepRise below) comes off through the
     // same contact, in the time this stroke's slip takes: the pad's actual
@@ -6905,11 +7023,18 @@ void AculeleEngine::initialisePluck(Voice& voice, int stringIndex,
         const bool thumbPad = parameters_.picking == PickingTechnique::Thumb
             || (parameters_.picking == PickingTechnique::Finger
                 && stringIndex == 0 && performanceRealism_.fingerstyleThumb);
+        // [estimate] Mechanism D widens soft thumb-flesh contact footprint (~4.8 mm
+        // thumb pad patch -> min 3.4-sample floor, 2.5x compliance slope) and
+        // index-flesh upstroke pad (~2.1 mm patch) while keeping nail/pick crisp.
         const float contactSamples = pick
             ? 0.35f * apertureSamples
-            : thumbPad
-                ? math::Sqrt(4.0f * apertureSamples * apertureSamples + 6.25f)
-                : apertureSamples;
+            : performanceRealism_.ukuleleFleshSaddlePvdf
+                ? (thumbPad
+                    ? math::Sqrt(6.25f * apertureSamples * apertureSamples + 11.56f)
+                    : math::Sqrt(1.69f * apertureSamples * apertureSamples + 2.25f))
+                : (thumbPad
+                    ? math::Sqrt(4.0f * apertureSamples * apertureSamples + 6.25f)
+                    : apertureSamples);
         // The aperture is a fraction of the string, fitted on Acustra's
         // 648 mm scale; the same finger covers 0.648/L more of a ukulele's.
         const float aperture = registeredPluckAperture(
@@ -6928,6 +7053,14 @@ void AculeleEngine::initialisePluck(Voice& voice, int stringIndex,
                              slipPole, voice.referencePickDelay[
                                  static_cast<std::size_t>(polarisation)],
                              voice.contactPeriodSamples, bendingWidth);
+            continue;
+        }
+        if (performanceRealism_.ukuleleFleshSaddlePvdf)
+        {
+            writeContinuousFleshRelease(loop, length,
+                releasedAmplitude * polarisationGain,
+                localPosition, aperture, modes, slipPole,
+                voice.contactPeriodSamples);
             continue;
         }
         const pickups::GaussianPluck pluck(localPosition, aperture);
@@ -7098,6 +7231,8 @@ void AculeleEngine::initialisePluck(Voice& voice, int stringIndex,
     voice.releaseTouch.amplitude = 0.0f;
     voice.peakLevel = voice.level;
     voice.releaseVelocity = -1.0f;
+    if (voice.harmonic <= 1 && performanceRealism_.ukuleleNeckWoodyAttack)
+        triggerWoodyAttackContact(voice, stringIndex, v, pick);
 }
 
 void AculeleEngine::returnToOpenString(Voice& voice, int stringIndex,
@@ -7949,6 +8084,198 @@ void AculeleEngine::warmLoopFromPeriodicChange(StringLoop& loop, int length,
     }
     loop.resetFilterStates();
     loop.warmSections(reads, n);
+}
+
+void AculeleEngine::writeContinuousFleshRelease(StringLoop& loop, int length,
+                                                float height, float position,
+                                                float aperture, int modes,
+                                                double slipPole,
+                                                float period) noexcept
+{
+    if (length <= 0 || !math::IsFinite(height) || height == 0.0f)
+        return;
+    const pickups::GaussianPluck referencePluck(position, aperture);
+    if (referencePluck.Uniform())
+        return;
+
+    const int n = slipFrameLength(length, period);
+    const double waveLenD = static_cast<double>(length);
+    const double posN = std::clamp(static_cast<double>(position), 0.01, 0.95);
+    const double sigmaN = std::max(static_cast<double>(aperture), 1.0e-9);
+    const double tauSamples = (math::IsFinite(slipPole) && slipPole > 0.0 && slipPole < 1.0)
+        ? (-1.0 / math::Log(slipPole))
+        : 0.0;
+
+    // 1. Write the unslipped Gaussian reference shape into [0, length) so we can
+    // preserve exact Thumb displacement-to-level spread and compute the periodic
+    // section-warming delta cleanly.
+    referencePluck.Write(loop.delay, length, height, modes);
+    const auto lineAt = [&loop] (int sample) -> float&
+    {
+        return loop.delay[static_cast<std::size_t>(
+            maximumDelaySamples - sample - 1)];
+    };
+    float* frame = releaseSlipFrame_.data();
+    float* change = releaseSlipChange_.data();
+    for (int sample = 0; sample < length; ++sample)
+        change[sample] = lineAt(sample);
+
+    // 2. Evaluate the continuous-time one-pole slipped triangle S(t; tau)
+    // (ProtocodusDSP/Pickups/ContinuousPluckRelease.h) anchored at the bridge
+    // (t = 0) with continuous Gaussian corner rounding as the unslipped/early-flesh
+    // baseline `change`, then apply the zero-phase rolling-flesh smoothing pass
+    // across the full periodic n-sample ring [0, n) so both the wrap junction at
+    // `length` and voice.releaseStepRise stay aligned (zero >6 kHz onset click).
+    const double triTau = 0.20 * tauSamples;
+    const pickups::ReleasedTriangle triangle(waveLenD, posN, triTau);
+    const double cornerScale = 1.0 / (posN * (1.0 - posN));
+    const int modeCount = std::max(modes, 1);
+    const auto cornerCorrection = [&] (double phase) noexcept
+    {
+        const auto images = [&] (double z) noexcept
+        {
+            const double wrapped = z - math::Floor(z + 0.5);
+            double sum = 0.0;
+            for (int image = -2; image <= 2; ++image)
+                sum += sigmaN * pickups::GaussianUnitCorner(
+                    math::Abs(wrapped + static_cast<double>(image)) / sigmaN);
+            return sum;
+        };
+        return cornerScale * (images(phase) - images(phase - posN));
+    };
+    for (int sample = 0; sample < length; ++sample)
+    {
+        const double basePhase = static_cast<double>(sample) / waveLenD;
+        double sum = 0.0;
+        for (int shift = 0; shift < modeCount; ++shift)
+        {
+            const double p = basePhase
+                + static_cast<double>(shift) / static_cast<double>(modeCount);
+            sum += cornerCorrection(p - math::Floor(p));
+        }
+        frame[sample] = static_cast<float>(sum / static_cast<double>(modeCount));
+    }
+    if (triTau > 0.0)
+    {
+        // First-order-hold continuous periodic slip on the smooth Gaussian corner
+        // term, matching ReleasedTriangle's continuous-time ODE with zero half-sample shift.
+        const double b = math::Exp(-1.0 / triTau);
+        const double alpha = triTau * (1.0 - b);
+        const double c0 = 1.0 - alpha;
+        const double c1 = alpha - b;
+        double state = 0.0;
+        double weight = 1.0;
+        for (int k = 0; k < length; ++k)
+        {
+            const int curr = length - 1 - k;
+            const int prev = curr == 0 ? length - 1 : curr - 1;
+            const double rhs = c0 * static_cast<double>(frame[curr])
+                + c1 * static_cast<double>(frame[prev]);
+            state += weight * rhs;
+            weight *= b;
+        }
+        if (1.0 - weight > 0.0)
+            state /= (1.0 - weight);
+        double previousSample = static_cast<double>(frame[length - 1]);
+        for (int sample = 0; sample < length; ++sample)
+        {
+            const double currentSample = static_cast<double>(frame[sample]);
+            const double rhs = c0 * currentSample + c1 * previousSample;
+            state = b * state + rhs;
+            frame[sample] = static_cast<float>(state);
+            previousSample = currentSample;
+        }
+    }
+    const auto triangleAt = [&] (int sample) noexcept
+    {
+        const double basePhase = static_cast<double>(sample) / waveLenD;
+        if (modeCount <= 1)
+            return triangle.AtPhase(basePhase);
+        double sum = 0.0;
+        for (int shift = 0; shift < modeCount; ++shift)
+            sum += triangle.AtPhase(basePhase
+                + static_cast<double>(shift) / static_cast<double>(modeCount));
+        return sum / static_cast<double>(modeCount);
+    };
+    const double endpoint = triangleAt(0) + static_cast<double>(frame[0]);
+    for (int sample = 0; sample < length; ++sample)
+    {
+        const double unit = (triangleAt(sample) + static_cast<double>(frame[sample]))
+                          - endpoint;
+        frame[sample] = static_cast<float>(static_cast<double>(height) * unit);
+    }
+    for (int sample = length; sample < n; ++sample)
+        frame[sample] = 0.0f;
+
+    // Match the pre-slip shape `change` identically to this continuous baseline so
+    // `frame - change` in warmLoopFromPeriodicChange has zero wrap seam at `length`.
+    for (int sample = 0; sample < length; ++sample)
+        change[sample] = frame[sample];
+
+    if (tauSamples > 0.0)
+    {
+        // Zero-phase forward-backward rolling-flesh smoothing pass across the
+        // full periodic n-sample ring (matches releaseOverPeriod's section-padded
+        // continuity so the tail [length, n) blends smoothly into sample 0).
+        const double fleshPole = math::Exp(-1.0 / std::max(tauSamples, 1.0e-6));
+        const double diff = 1.0 - fleshPole;
+        const double t = diff * diff / (2.0 * fleshPole * (math::Sqrt(2.0) - 1.0));
+        const double q = 1.0 / (1.0 + t + math::Sqrt(t) * math::Sqrt(2.0 + t));
+        for (int pass = 0; pass < 2; ++pass)
+        {
+            const auto x = [&] (int k) noexcept -> float&
+            {
+                return frame[pass == 0 ? k : n - 1 - k];
+            };
+            double state = 0.0;
+            double weight = 1.0;
+            for (int k = 0; k < n; ++k)
+            {
+                state += weight * static_cast<double>(x(n - 1 - k));
+                weight *= q;
+            }
+            if (1.0 - weight > 0.0)
+                state *= (1.0 - q) / (1.0 - weight);
+            for (int k = 0; k < n; ++k)
+            {
+                state = (1.0 - q) * static_cast<double>(x(k)) + q * state;
+                x(k) = static_cast<float>(state);
+            }
+        }
+    }
+
+    // Preserve the calibrated displacement-to-level spread law across velocities.
+    const auto spread = [] (const float* line, int count) noexcept
+    {
+        double mean = 0.0;
+        for (int sample = 0; sample < count; ++sample)
+            mean += static_cast<double>(line[sample]);
+        mean /= static_cast<double>(count);
+        double sum = 0.0;
+        for (int sample = 0; sample < count; ++sample)
+        {
+            const double diff = static_cast<double>(line[sample]) - mean;
+            sum += diff * diff;
+        }
+        return sum;
+    };
+    const double before = spread(change, length);
+    const double after = spread(frame, length);
+    if (before > 0.0 && after > 0.0)
+    {
+        const float scale = static_cast<float>(math::Sqrt(before / after));
+        for (int sample = 0; sample < n; ++sample)
+            frame[sample] *= scale;
+    }
+
+    for (int sample = 0; sample < n; ++sample)
+    {
+        const float written = sample < length ? change[sample] : 0.0f;
+        if (sample < length)
+            lineAt(sample) = frame[sample];
+        change[sample] = frame[sample] - written;
+    }
+    warmLoopFromPeriodicChange(loop, length, change, n, frame);
 }
 
 void AculeleEngine::writePickRelease(StringLoop& loop, int length, float height,
@@ -10194,7 +10521,9 @@ void AculeleEngine::allSoundOff(int midiChannel) noexcept
     }
     const int lastChannel = isLowerZoneMaster(midiChannel) ? lowerZoneMemberCount_ + 1 : midiChannel;
     handGestures_.stopChannels(midiChannel, lastChannel);
-    if (getActiveVoiceCount() == 0 && !handGestures_.active())
+    pluckWoodyGestures_.StopChannels(midiChannel, lastChannel);
+    if (getActiveVoiceCount() == 0 && !handGestures_.active()
+        && !pluckWoodyGestures_.Active())
     {
         for (int string = 0; string < stringCount; ++string)
             returnToOpenString(voices_[static_cast<std::size_t>(string)], string, true);
@@ -10275,6 +10604,10 @@ void AculeleEngine::setBridgeCouplingEnabled(bool enabled) noexcept
     bridgeCouplingEnabled_ = enabled;
     ++voiceConfigurationGeneration_;
     bridgeLoad_.Reset();
+    neckAdmittance_.Reset();
+    neckDisplacement_.fill(0.0f);
+    for (auto& derivative : neckVelocityDerivatives_)
+        derivative.Reset();
     for (auto& derivative : bridgePowerDerivatives_)
         derivative.Reset();
     bridgeVelocityDerivative_.Reset();
@@ -10844,6 +11177,13 @@ ACULELE_NOINLINE void AculeleEngine::Voice::StringAxialForce::clear() noexcept
     *this = StringAxialForce {};
 }
 
+float AculeleEngine::activeBreakAngleProjection() const noexcept
+{
+    return performanceRealism_.ukuleleFleshSaddlePvdf
+        ? ukuleleBreakAngleProjection
+        : guitarBreakAngleProjection;
+}
+
 ACULELE_NOINLINE void AculeleEngine::designStringAxialForce(Voice& voice, int stringIndex) noexcept
 {
     auto& axial = voice.stringAxialForce;
@@ -10884,19 +11224,65 @@ ACULELE_NOINLINE void AculeleEngine::designStringAxialForce(Voice& voice, int st
                       performanceRealism_.axialWaves, filters::AxialTuning::Iterative, 0.0))
     {
         axial.clear();
+        voice.tensionBloomScale = 0.0f;
         return;
     }
     // Use the pickup's guarded force unit even below 0.1 mm excursion.
-    axial.forceScale = static_cast<float>(-static_cast<double>(breakAngleProjection)
+    axial.forceScale = static_cast<float>(-static_cast<double>(activeBreakAngleProjection())
         / piezoNewtonsPerUnit_);
+
+    // Configure Mechanism E's passive audio-rate Kirchhoff-Carrier SAV tension
+    // bloom oscillator (Risse, Helie & Bilbao, DAFx25 [reported]; Bank & Sujbert,
+    // JASA 117 (2005) [reported]). Driven by instantaneous transverse bridge
+    // slope squared at 2*f0 with damping zeta = 0.55 and zero DC mean so
+    // strong ff plucks/strums radiate harmonic bloom into 1.5-6 kHz proportionally
+    // to (EA - T0) / (2 T0 L^2) with zero tuning drift or limit cycles.
+    const double safeLen = static_cast<double>(length);
+    const double safeTension = std::max(static_cast<double>(tension), 1.0);
+    const double excessRigidity = std::max(rigidity - safeTension, 0.0);
+    const double f0 = math::Sqrt(safeTension / std::max(linearMass, 1.0e-7))
+                    / (2.0 * safeLen);
+    physics::SavOscillatorParams sav {};
+    sav.mass = 1.0; // normalized dimensionless oscillator mass
+    sav.frequencyHz = std::clamp(2.0 * f0, 120.0,
+        std::min(3200.0, 0.22 * sampleRate_)); // [estimate] 2*f0 longitudinal tension-bloom oscillator (Hz)
+    sav.damping = 2.0 * piDouble * sav.frequencyHz * 1.10; // [estimate] zeta = 0.55 passive viscoelastic bloom damping
+    sav.cubicStiffness = 0.5 * piDouble * piDouble * sav.frequencyHz * sav.frequencyHz
+        * (excessRigidity / (safeTension * safeLen * safeLen)); // [reported] scaled hardening term
+    sav.shiftEnergy = 1.0e-4;  // [estimate] SAV gauge shift C0 (J)
+    sav.driftRegRate = 30.0;   // [reported] Risse et al. DAFx25 power-balanced drift regulation (1/s)
+    voice.tensionBloomSav.SetParameters(sav);
+    // Dimensionless delay-modulation scale proportional to pi^2 * (EA - T0) / (4 T0 L^2) [reported].
+    voice.tensionBloomScale = static_cast<float>(
+        0.5 * piDouble * piDouble * excessRigidity / (2.0 * safeTension * safeLen * safeLen));
 }
 
 float AculeleEngine::renderStringAxialForce(Voice& voice, int stringIndex) noexcept
 {
     auto& axial = voice.stringAxialForce;
+    const auto relaxBloom = [&] () noexcept
+    {
+        if (voice.tensionBloomMod != 0.0f)
+        {
+            voice.tensionBloomMod *= 0.96f;
+            if (math::Abs(voice.tensionBloomMod) < 1.0e-9f)
+                voice.tensionBloomMod = 0.0f;
+            for (auto& loop : voice.loops)
+                loop.tensionDelayMod = voice.tensionBloomMod * loop.currentDelay;
+        }
+        else
+        {
+            for (auto& loop : voice.loops)
+                loop.tensionDelayMod = 0.0f;
+        }
+    };
     const bool driven = voice.played;
-    if (!driven && !axial.ringing)
+    if (!driven && !axial.ringing && voice.tensionBloomSav.IsSilent())
+    {
+        relaxBloom();
         return 0.0f;
+    }
+    bool quietGated = false;
     if (driven)
     {
         // The stretch goes as the square of the string's motion, so once the
@@ -10913,7 +11299,10 @@ float AculeleEngine::renderStringAxialForce(Voice& voice, int stringIndex) noexc
         // 80.7 dB or more under (Docs/decisions.md, 2026-11-17).
         constexpr float quietDrive = 0.0316228f; // -30 dB
         if (axial.countdown <= 0 && axial.drive < quietDrive * axial.drivePeak)
+        {
             axial.rereference = true;
+            quietGated = true;
+        }
         else if (axial.countdown <= 0)
         {
             if (!axial.designed || !(voice.tensionNewtons > 0.0f)
@@ -10954,6 +11343,50 @@ float AculeleEngine::renderStringAxialForce(Voice& voice, int stringIndex) noexc
     }
     const float output = axial.Process(input, performanceRealism_.axialWaves);
     axial.ringing = true;
+
+    if (performanceRealism_.twoWayTensionBloom && voice.tensionBloomScale > 0.0f)
+    {
+        // Audio-rate instantaneous transverse slope energy y_x^2 drives the
+        // passive 2*f0 SAV tension oscillator cleanly without depending on
+        // longitudinal round-trip differences (preserving StringAxialForce uniformity).
+        const double f0 = math::Sqrt(
+            std::max(static_cast<double>(voice.tensionNewtons), 1.0)
+            / std::max(static_cast<double>(stringLinearMass(
+                stringConstruction(parameters_, stringIndex))), 1.0e-7))
+            / (2.0 * std::max(static_cast<double>(voice.speakingLengthMetres), 0.10));
+        const double savFreq = std::clamp(2.0 * f0, 120.0,
+            std::min(3200.0, 0.22 * sampleRate_));
+        const double omega2 = (twoPi * savFreq) * (twoPi * savFreq);
+        const double slopeDrive = (driven && !quietGated && math::IsFinite(voice.instantSlopeEnergy))
+            ? std::clamp(static_cast<double>(voice.instantSlopeEnergy) * 0.0025 * omega2, 0.0, 25.0 * omega2)
+            : 0.0;
+        const double q = voice.tensionBloomSav.Step(slopeDrive);
+        // Zero-mean AC tension modulation scaled by EA / (2 T0 L^2) [reported]
+        // injects audio-rate Kirchhoff-Carrier wave steepening into 1.5-6 kHz.
+        const float rawRatio = clamp(0.0028f * voice.tensionBloomScale * static_cast<float>(q),
+                                     -0.006f, 0.006f);
+        voice.tensionBloomDc += (1.0f - tensionBloomDcPole_)
+                              * (rawRatio - voice.tensionBloomDc);
+        if (math::Abs(voice.tensionBloomDc) < 1.0e-20f)
+            voice.tensionBloomDc = 0.0f;
+        const float acRatio = clamp(rawRatio - voice.tensionBloomDc, -0.0025f, 0.0025f);
+        const float targetFrac = -acRatio;
+        const float maxFracStep = tensionBloomSlew_
+                                / std::max(voice.loops[0].currentDelay, 8.0f);
+        const float delta = clamp(targetFrac - voice.tensionBloomMod,
+                                  -maxFracStep, maxFracStep);
+        voice.tensionBloomMod += delta;
+        if (math::Abs(voice.tensionBloomMod) < 1.0e-9f
+            && voice.tensionBloomSav.IsSilent() && (quietGated || !driven))
+            voice.tensionBloomMod = 0.0f;
+        const float maxSamples = 0.09f * sampleRateRatio_;
+        for (auto& loop : voice.loops)
+            loop.tensionDelayMod = clamp(voice.tensionBloomMod * loop.currentDelay,
+                                         -maxSamples, maxSamples);
+    }
+    else
+        relaxBloom();
+
     if (!driven)
     {
         // Rung out once the force stays under a nanonewton for a whole
@@ -10963,6 +11396,9 @@ float AculeleEngine::renderStringAxialForce(Voice& voice, int stringIndex) noexc
         else if (++axial.quietSamples > axial.ringDelay + 2)
         {
             axial.clear();
+            voice.tensionBloomSav.Reset();
+            voice.tensionBloomDc = 0.0f;
+            relaxBloom();
             return 0.0f;
         }
     }
@@ -11051,6 +11487,8 @@ void AculeleEngine::finishVoice(Voice& voice, int stringIndex,
                                     * referenceRate * horizontalVelocity;
         const float rawEnergy = verticalSlope * verticalSlope
                               + horizontalSlope * horizontalSlope;
+        voice.instantSlopeEnergy = math::IsFinite(rawEnergy)
+            ? std::min(rawEnergy, 2500.0f) : 0.0f;
         if (math::BitsOf(voice.loops[0].currentDelay) != voice.observedSlopeDelay)
         {
             voice.observedSlopeAlpha = 1.0f - math::Exp(
@@ -11364,7 +11802,8 @@ void AculeleEngine::preparePiezoSaddleBank() noexcept
                 + (double(piezoSaddleMaximum_) - piezoSaddleAnchor_)
                     * (index - piezoSaddleBankHalf) / piezoSaddleBankHalf;
         piezoSaddleBank_[static_cast<std::size_t>(index)]
-            = designPiezoSaddle(sampleRate_, impedance);
+            = designPiezoSaddle(sampleRate_, impedance,
+                                performanceRealism_.ukuleleFleshSaddlePvdf);
     }
     piezoSaddleImpedance_ = -1.0f;
     updatePiezoSaddle(piezoSaddleAnchor_);
@@ -11408,11 +11847,13 @@ void AculeleEngine::updatePiezoSaddle(float impedance) noexcept
 // Below 16 kHz use the established four-tap, pole-free approximation, also
 // delayed seven samples. Tests/PiezoCircuitTests.cpp checks every regime.
 AculeleEngine::PiezoSaddleFilter
-AculeleEngine::designPiezoSaddle(double sampleRate, double impedance) noexcept
+AculeleEngine::designPiezoSaddle(double sampleRate, double impedance,
+                                 bool ukuleleSaddle) noexcept
 {
     using D = PiezoDesign;
-    constexpr protocodus::dsp::circuits::PiezoSaddle saddle {
-        D::saddleMass, D::elementHz, D::elementLoss, D::bridgeConductance
+    const circuits::PiezoSaddle saddle {
+        ukuleleSaddle ? D::ukuleleSaddleMass : D::guitarSaddleMass,
+        D::elementHz, D::elementLoss, D::bridgeConductance
     };
     return saddle.DesignDelayed(sampleRate, impedance);
 }
@@ -11423,6 +11864,12 @@ void AculeleEngine::resetPiezo() noexcept
     piezoTransport_ = 0.0f;
     piezoSaddleOutput_.fill(0.0f);
     piezoPreamp_.Reset();
+    pvdfChargeAmp_.Reset();
+    pvdfLatencyLine_.fill(0.0f);
+    pvdfLatencyIndex_ = 0;
+    lastPvdfOpenVolts_ = 0.0f;
+    lastPvdfJackVolts_ = 0.0f;
+    lastPvdfOutputVolts_ = 0.0f;
     piezoSilent_ = true;
 }
 
@@ -11458,6 +11905,7 @@ void AculeleEngine::configurePiezoUnit() noexcept
     if (piezoPreamp_.MidbandGain() > 0.0)
         piezoOutputScale_ = 1.0 / (D::voltsPerNewton * piezoNewtonsPerUnit_
                                    * piezoPreamp_.MidbandGain());
+    pvdfOutputScale_ = 1.0 / (D::pvdfVoltsPerNewton * piezoNewtonsPerUnit_);
 }
 
 float AculeleEngine::renderPiezo(float force) noexcept
@@ -11493,36 +11941,230 @@ float AculeleEngine::renderPiezo(float force) noexcept
     const float pressed = static_cast<float>(feed - saddle.a1 * y[0] - saddle.a2 * y[1]);
     y[1] = y[0];
     y[0] = pressed;
-    // 2. The element's open-circuit voltage.
-    const double open = D::voltsPerNewton * piezoNewtonsPerUnit_ * static_cast<double>(pressed);
-    piezoPreamp_.Process(open);
-    // Exact silence: once the input has stopped and every state is below
-    // 10 nV (50 dB under the preamp's own 1.2 uV of noise) and the saddle's
-    // histories below 50 nN, they are all zeroed together; zeroing one
-    // while another still moves would itself be an input.
-    if (input == 0.0f)
+    double electricalOutVolts = 0.0;
+    double activeScale = piezoOutputScale_;
+    if (performanceRealism_.ukuleleFleshSaddlePvdf)
     {
-        const float saddleFloor = piezoSaddleFloor_;
-        bool quiet = math::Abs(y[0]) < saddleFloor && math::Abs(y[1]) < saddleFloor;
-        for (float value : x)
-            quiet = quiet && math::Abs(value) < saddleFloor;
-        if (quiet && piezoPreamp_.IsQuiet())
-            resetPiezo();
+        // Bonded PVDF film + OPA1642 charge amplifier (PiezoChargeAmp.h),
+        // delayed by piezoElectricalLatencySamples (7 samples) so Main/Piezo/Mic
+        // maintain the exact 15-sample alignment contract at every host rate.
+        constexpr circuits::ReferencePVDFPatch pvdfPatch {
+            D::pvdfPatchLengthMetres, D::pvdfPatchWidthMetres
+        };
+        const double pressedNewtons = piezoNewtonsPerUnit_ * static_cast<double>(pressed);
+        const double chargeCoulombs = D::pvdfChargePerNewton * pressedNewtons;
+        const double rawVolts = -pvdfChargeAmp_.ProcessCharge(chargeCoulombs);
+        pvdfChargeAmp_.FlushTiny();
+        const auto slot = static_cast<std::size_t>(pvdfLatencyIndex_);
+        const float delayedVolts = pvdfLatencyLine_[slot];
+        pvdfLatencyLine_[slot] = static_cast<float>(rawVolts);
+        pvdfLatencyIndex_ = pvdfLatencyIndex_ + 1 == piezoElectricalLatencySamples
+            ? 0 : pvdfLatencyIndex_ + 1;
+        lastPvdfOpenVolts_ = static_cast<float>(chargeCoulombs / pvdfPatch.Capacitance());
+        lastPvdfJackVolts_ = delayedVolts;
+        lastPvdfOutputVolts_ = static_cast<float>(rawVolts);
+        electricalOutVolts = static_cast<double>(delayedVolts);
+        activeScale = pvdfOutputScale_;
+        if (input == 0.0f)
+        {
+            const float saddleFloor = piezoSaddleFloor_;
+            bool quiet = math::Abs(y[0]) < saddleFloor && math::Abs(y[1]) < saddleFloor;
+            for (float value : x)
+                quiet = quiet && math::Abs(value) < saddleFloor;
+            bool lineQuiet = true;
+            for (float v : pvdfLatencyLine_)
+                lineQuiet = lineQuiet && math::Abs(v) < 1.0e-8f;
+            if (quiet && lineQuiet
+                && math::Abs(pvdfChargeAmp_.OutputVoltage()) < 1.0e-8
+                && math::Abs(pvdfChargeAmp_.NodeVoltage()) < 1.0e-8)
+                resetPiezo();
+        }
+    }
+    else
+    {
+        // 2. Legacy PZT element open-circuit voltage + ESP Project 202 preamp.
+        const double open = D::voltsPerNewton * piezoNewtonsPerUnit_ * static_cast<double>(pressed);
+        piezoPreamp_.Process(open);
+        electricalOutVolts = piezoPreamp_.OutputVolts();
+        if (input == 0.0f)
+        {
+            const float saddleFloor = piezoSaddleFloor_;
+            bool quiet = math::Abs(y[0]) < saddleFloor && math::Abs(y[1]) < saddleFloor;
+            for (float value : x)
+                quiet = quiet && math::Abs(value) < saddleFloor;
+            if (quiet && piezoPreamp_.IsQuiet())
+                resetPiezo();
+        }
     }
     // 7. The level: the match to the microphones, on the output reference
-    // for the construction and Picking
-    // (ConstructionLoudnessData.h). It is smoothed as one value, like the
-    // microphones' reference, so a change glides along one curve and never
-    // overshoots where the two factors move apart.
+    // for the construction and Picking (ConstructionLoudnessData.h).
     piezoTrim_ = control::SettlingGlide(piezoTrim_, targetPiezoTrim_, parameterSmoothing_);
     const auto result = static_cast<float>(
-        static_cast<double>(piezoTrim_) * piezoOutputScale_ * piezoPreamp_.OutputVolts());
+        static_cast<double>(piezoTrim_) * activeScale * electricalOutVolts);
     if (!math::IsFinite(result))
     {
         resetPiezo();
         return 0.0f;
     }
     return result;
+}
+
+void AculeleEngine::prepareNeckAdmittance() noexcept
+{
+    neckAdmittance_.Prepare(sampleRate_, ukuleleNeckSpecs);
+    const float scaleLength = scaleLengthFor(parameters_.shape);
+    const auto notes = openNotes(parameters_.tuning);
+    for (int string = 0; string < stringCount; ++string)
+    {
+        const float z = stringImpedance(parameters_, string,
+            notes[static_cast<std::size_t>(string)]) * masterTuneRatio_;
+        updateNeckPort(string, scaleLength, z);
+    }
+    neckAdmittance_.Solve();
+    neckDisplacement_.fill(0.0f);
+    for (auto& derivative : neckVelocityDerivatives_)
+        derivative.Reset();
+}
+
+void AculeleEngine::updateNeckPort(int stringIndex, float speakingLength,
+                                   float impedance) noexcept
+{
+    if (stringIndex < 0 || stringIndex >= stringCount)
+        return;
+    const auto shape = ukuleleNeckPortShape(
+        stringIndex, speakingLength, scaleLengthFor(parameters_.shape));
+    neckAdmittance_.SetStringPort(static_cast<std::size_t>(stringIndex),
+        shape, static_cast<double>(std::max(impedance, 0.0f)));
+}
+
+float AculeleEngine::neckPhaseDelaySamples(float frequency, int stringIndex,
+                                           float speakingLength,
+                                           float impedance) const noexcept
+{
+    if (!(sampleRate_ > 1.0) || !(frequency > 0.0f) || !(impedance > 0.0f)
+        || stringIndex < 0 || stringIndex >= stringCount)
+        return 0.0f;
+    const double omega = 2.0 * piDouble * static_cast<double>(frequency) / sampleRate_;
+    const auto shape = ukuleleNeckPortShape(
+        stringIndex, speakingLength, scaleLengthFor(parameters_.shape));
+    std::array<double, neckModeCount> conductances {};
+    for (std::size_t k = 0; k < neckModeCount; ++k)
+    {
+        const double c = static_cast<double>(shape[k]);
+        conductances[k] = c * c;
+    }
+    const double delay = modal::NeckPhaseDelay(
+        omega, sampleRate_, static_cast<double>(impedance),
+        ukuleleNeckSpecs.data(), conductances.data(), neckModeCount);
+    return math::IsFinite(delay) ? static_cast<float>(delay) : 0.0f;
+}
+
+void AculeleEngine::triggerWoodyAttackContact(const Voice& voice, int stringIndex,
+                                              float velocity,
+                                              bool nailContact) noexcept
+{
+    if (!prepared_ || !(velocity > 0.0f))
+        return;
+    // Early 0.5-1 kHz finger/nail unloading shell impulse closing Aculele's
+    // documented -15.8 dB first-20-ms low-mid woody attack deficit
+    // (Docs/validation/attack-and-sustain-2026-11-09.md [reported]).
+    float scale = clamp(voice.repluckForceGain, 0.15f, 1.35f)
+                * clamp(voice.strokeEdgeGain, 0.5f, 1.2f);
+    if (voice.mutedStroke)
+        scale *= 0.55f;
+    // Prevent 4-string strum stacks from stacking linearly into peak headroom spikes.
+    if (pluckWoodyGestures_.Active())
+        scale *= 0.45f;
+    oscillators::ContactGestureProfile profile {};
+    profile.seconds = nailContact ? 0.014f : 0.018f;       // [estimate] 14-18 ms woody finger/nail shell unloading
+    profile.colourHz = nailContact ? 660.0f : 590.0f;      // [estimate] 500-1000 Hz inter-partial woody shell band
+    profile.body = (nailContact ? 0.0026f : 0.0032f) * scale;     // [estimate] bridge/heel heave unloading force
+    profile.pickup = (nailContact ? 0.00070f : 0.00090f) * scale; // [estimate] under-saddle woody coupling
+    profile.air = 0.0f;                                    // [estimate] woody unloading radiates solely via neck/body modes (zero direct air hiss)
+    profile.arm = 0.024f * saddleLeverArm(stringIndex);    // [estimate] string lateral lever arm
+    profile.rebound = 0.26f;                               // [estimate] secondary heel-top rebound pulse (3-7 ms)
+    profile.impact = 0.25f;                                // [estimate] smooth unloading pulse (DC blocked by 4th-order SVF)
+    profile.durationBase = 1.15f;                          // [estimate] soft/hard contact duration slope
+    profile.durationVelScale = 0.22f;
+    profile.colourBase = 0.72f;                            // [estimate] keeps band centre strictly inside 500-850 Hz
+    profile.colourVelScale = 0.26f;
+    profile.levelJitter = 0.10f;
+    profile.airJitter = 0.06f;
+    profile.armJitter = 0.006f;
+    profile.roundContactLength = true;
+    (void)pluckWoodyGestures_.Trigger(profile, velocity, voice.midiChannel, sampleRate_);
+}
+
+void AculeleEngine::prepareStudioMicrophones() noexcept
+{
+    // Matched stereo pair of Schoeps CMC 6 MK 4 cardioid condensers [spec]
+    // positioned at close studio acoustic ukulele distances (0.28 m neck/soundhole
+    // at 18 deg off-axis, cos = 0.9511; 0.31 m lower-bout at 14 deg off-axis,
+    // cos = 0.9703 [estimate]) relative to the body bank's ~0.52 m reference
+    // calibration pose (Zadvitskiy, DAGA 2024 [reported]).
+    constexpr double leftDistM = 0.28;   // [estimate] soundhole/neck cardioid distance (m)
+    constexpr double rightDistM = 0.31;  // [estimate] lower-bout cardioid distance (m)
+    constexpr double leftCos = 0.9511;   // [estimate] cos(18 deg) off-axis incidence
+    constexpr double rightCos = 0.9703;  // [estimate] cos(14 deg) off-axis incidence
+    constexpr double refDistM = 0.52;    // [estimate] body-bank studio reference distance (m)
+    constexpr double refCos = 0.985;     // [estimate] cos(10 deg) reference incidence
+
+    stereoMics_[0].Prepare(microphones::kSchoepsMk4, sampleRate_);
+    stereoMics_[0].SetAngle(leftCos);
+    stereoMics_[0].SetInputScale(0.35); // [estimate] ~0.35 engine units per Pa at close ukulele SPL
+    stereoMics_[1].Prepare(microphones::kSchoepsMk4, sampleRate_);
+    stereoMics_[1].SetAngle(rightCos);
+    stereoMics_[1].SetInputScale(0.35);
+
+    monoMicCapsule_.Prepare(microphones::kDpa4006A, sampleRate_); // [spec] DPA 4006A omni free-field grid
+    monoMicCapsule_.SetAngle(0.96); // [estimate] cos(16 deg) mono spot angle
+    monoMicCapsule_.SetInputScale(0.35);
+
+    stereoProximity_[0].Prepare(sampleRate_);
+    stereoProximity_[0].Configure(leftDistM, leftCos, refDistM, refCos, 0.5);
+    stereoProximity_[1].Prepare(sampleRate_);
+    stereoProximity_[1].Configure(rightDistM, rightCos, refDistM, refCos, 0.5);
+    monoProximity_.Prepare(sampleRate_);
+    monoProximity_.SetBypass(); // [spec] DPA 4006A pressure omni (gradient = 0) has zero proximity boost
+
+    // Close-range rigid-sphere near-field diffraction & parallax cues (Duda &
+    // Martens 1998 [reported]), normalized by mean stereo broadband gain so ILD
+    // asymmetry and 300 Hz / 3 kHz close-range shelves act without shifting
+    // overall -9 VU preset loudness calibration.
+    nearFieldDesigner_.Prepare(sampleRate_);
+    stereoNearFieldCues_[0] = nearFieldDesigner_.Design(0.42, 1.06, 0.90); // [estimate] close left incidence
+    stereoNearFieldCues_[1] = nearFieldDesigner_.Design(0.42, 1.46, 0.90); // [estimate] close right incidence
+    const float meanStereoNfGain = 0.5f * (stereoNearFieldCues_[0].gain + stereoNearFieldCues_[1].gain);
+    if (meanStereoNfGain > 1.0e-6f)
+    {
+        const float leftAxis = static_cast<float>(
+            microphones::Microphone::Pattern(0.5, leftCos));
+        const float rightAxis = static_cast<float>(
+            microphones::Microphone::Pattern(0.5, rightCos));
+        stereoNearFieldCues_[0].gain /= (meanStereoNfGain * std::max(leftAxis, 0.1f));
+        stereoNearFieldCues_[1].gain /= (meanStereoNfGain * std::max(rightAxis, 0.1f));
+    }
+    monoNearFieldCue_ = nearFieldDesigner_.Design(0.45, 1.28, 0.90); // [estimate] close mono spot
+    monoNearFieldCue_.gain = 1.0f;
+
+    stereoDiffuseGain_ = static_cast<float>(microphones::Microphone::Diffuse(0.5));
+    monoDiffuseGain_ = static_cast<float>(microphones::Microphone::Diffuse(0.0));
+    resetStudioMicrophones();
+}
+
+void AculeleEngine::resetStudioMicrophones() noexcept
+{
+    for (auto& mic : stereoMics_)
+        mic.Clear();
+    monoMicCapsule_.Clear();
+    for (auto& prox : stereoProximity_)
+        prox.Reset();
+    monoProximity_.Reset();
+    for (auto& nf : stereoNearFieldFilters_)
+        nf.Reset();
+    monoNearFieldFilter_.Reset();
+    studioMicsActive_ = false;
+    studioMicsQuietSamples_ = 0;
 }
 
 bool AculeleEngine::suspend() noexcept
@@ -11532,7 +12174,8 @@ bool AculeleEngine::suspend() noexcept
     // engine that was never suspended. Clearing the residue sooner, while
     // it was under -120 dBFS at the output, changed a chord struck seconds
     // later by up to 6e-4 (2026-10-12 decision).
-    if (!prepared_ || !idleFlushed_ || handGestures_.active())
+    if (!prepared_ || !idleFlushed_ || handGestures_.active()
+        || pluckWoodyGestures_.Active())
         return false;
     for (const auto& voice : voices_)
         if (voice.played || voice.keyDown || voice.pedalHeld
@@ -12049,16 +12692,116 @@ void AculeleEngine::process(float* left, float* right, const OutputBuses& buses,
                                  + portRates[1] * portRates[5];
         }
 
+        const bool woodyActive = performanceRealism_.ukuleleNeckWoodyAttack
+                              && pluckWoodyGestures_.Active();
+        oscillators::ContactGestureDrive woodyContact {};
+        if (woodyActive)
+            woodyContact = pluckWoodyGestures_.Render();
+        if (performanceRealism_.ukuleleNeckWoodyAttack)
+        {
+            // 4th-order 680 Hz bandpass shaper (-24 dB/oct skirts above 1 kHz, exact
+            // 0 DC gain) confines woody unloading strictly to the 0.5-1 kHz band.
+            const std::array<double, 3> inputs {
+                static_cast<double>(woodyContact.force),
+                static_cast<double>(woodyContact.moment),
+                static_cast<double>(woodyContact.pickup)
+            };
+            std::array<double, 3> shaped {};
+            bool nonzero = woodyActive;
+            if (!nonzero)
+            {
+                for (double s : woodySvfStates_[0]) nonzero = nonzero || (math::Abs(s) > 1.0e-15);
+                for (double s : woodySvfStates_[1]) nonzero = nonzero || (math::Abs(s) > 1.0e-15);
+            }
+            if (nonzero)
+            {
+                const double norm = woodySvfCoeffs_.damping;
+                for (std::size_t ch = 0; ch < 3; ++ch)
+                {
+                    const auto s0 = filters::TptSvfStep(inputs[ch],
+                        woodySvfCoeffs_.a1, woodySvfCoeffs_.a2, woodySvfCoeffs_.a3,
+                        woodySvfStates_[0][2 * ch], woodySvfStates_[0][2 * ch + 1]);
+                    const auto s1 = filters::TptSvfStep(s0.band * norm,
+                        woodySvfCoeffs_.a1, woodySvfCoeffs_.a2, woodySvfCoeffs_.a3,
+                        woodySvfStates_[1][2 * ch], woodySvfStates_[1][2 * ch + 1]);
+                    shaped[ch] = s1.band * norm;
+                }
+                woodyContact.force = static_cast<float>(shaped[0]);
+                woodyContact.moment = static_cast<float>(shaped[1]);
+                woodyContact.pickup = static_cast<float>(shaped[2]);
+            }
+            else
+            {
+                for (auto& st : woodySvfStates_) st.fill(0.0);
+                woodyContact.force = woodyContact.moment = woodyContact.pickup = 0.0f;
+            }
+        }
+
+        if (bridgeCouplingEnabled_ && performanceRealism_.ukuleleNeckWoodyAttack)
+        {
+            float neckPush[stringCount] {};
+            float neckBearingVel[stringCount] {};
+            for (int string = 0; string < stringCount; ++string)
+            {
+                const auto idx = static_cast<std::size_t>(string);
+                auto& voice = voices_[idx];
+                const float arm = saddleLeverArm(string);
+                const float bridgeReflected = verticalIncident[idx]
+                    - (bridgeDisplacement + arm * bridgeRotation);
+                auto& deriv = neckVelocityDerivatives_[idx];
+                float arrivingVel = 0.0f;
+                if (voice.loops[0].derivativeNeedsPriming)
+                {
+                    deriv.Reset(bridgeReflected);
+                }
+                else if (crossingRelease || voice.loops[0].derivativeCrossesRelease)
+                {
+                    arrivingVel = deriv.ProcessAcrossRelease(bridgeReflected, sampleRateRatio);
+                }
+                else if (crossingConfigure || voice.loops[0].derivativeCrossesContact)
+                {
+                    arrivingVel = deriv.ProcessAcrossStep(bridgeReflected, sampleRateRatio);
+                }
+                else
+                {
+                    arrivingVel = deriv.Process(bridgeReflected, sampleRateRatio);
+                }
+                const float port = (voice.played || sympatheticStringsEnabled_)
+                    ? (voice.characteristicImpedance * voice.appliedBendImpedanceScale)
+                    : 0.0f;
+                neckPush[string] = 2.0f * port * arrivingVel
+                                 + 0.30f * woodyContact.force;
+            }
+            neckAdmittance_.Move(neckPush, neckBearingVel);
+            for (int string = 0; string < stringCount; ++string)
+            {
+                const auto idx = static_cast<std::size_t>(string);
+                const float nextDisp = neckLeakPole_ * neckDisplacement_[idx]
+                    + neckBearingVel[string] * inverseSampleRateRatio_;
+                neckDisplacement_[idx] = math::Abs(nextDisp) < 1.0e-20f ? 0.0f : nextDisp;
+            }
+            for (std::size_t k = 0; k < neckModeCount; ++k)
+            {
+                const float modeVel = static_cast<float>(
+                    neckAdmittance_.ModeVelocity(static_cast<std::ptrdiff_t>(k)));
+                axialBodyForce += ukuleleNeckHeelForceGains[k] * modeVel;
+                axialBodyMoment += ukuleleNeckHeelMomentGains[k] * modeVel;
+            }
+        }
+        else
+            neckDisplacement_.fill(0.0f);
+
         for (int string = 0; string < stringCount; ++string)
         {
             const float arm = saddleLeverArm(string);
-            finishVoice(voices_[static_cast<std::size_t>(string)], string,
-                verticalIncident[static_cast<std::size_t>(string)],
-                horizontalIncident[static_cast<std::size_t>(string)],
-                excitation[static_cast<std::size_t>(string)],
-                tailIncident[static_cast<std::size_t>(string)],
-                tailParallelIncident[static_cast<std::size_t>(string)],
-                bridgeDisplacement + arm * bridgeRotation,
+            const auto idx = static_cast<std::size_t>(string);
+            finishVoice(voices_[idx], string,
+                verticalIncident[idx],
+                horizontalIncident[idx],
+                excitation[idx],
+                tailIncident[idx],
+                tailParallelIncident[idx],
+                bridgeDisplacement + arm * bridgeRotation + neckDisplacement_[idx],
                 lastBridgeVelocity_ + arm * bridgeRotationRate,
                 -saddleHeight * bridgeRotation);
         }
@@ -12069,6 +12812,15 @@ void AculeleEngine::process(float* left, float* right, const OutputBuses& buses,
         // physical model. Sending it through displacement-wave derivatives
         // or transverse loss would attenuate precisely the handling modes
         // a soft fingertip excites. The zero branch retains baseline bits.
+        if (performanceRealism_.ukuleleNeckWoodyAttack
+            && (woodyContact.force != 0.0f || woodyContact.moment != 0.0f || woodyContact.pickup != 0.0f))
+        {
+            // Finger/nail unloading impulse acts downward to relieve upward bridge
+            // preload in the same phase convention as lastBridgeBodyForce_.
+            axialBodyForce -= woodyContact.force;
+            axialBodyMoment -= woodyContact.moment;
+            axialPiezoForce -= woodyContact.pickup;
+        }
         const bool handContact = handGestures_.active();
         HandGestureSource::Drive contact {};
         if (handContact)
@@ -12089,9 +12841,47 @@ void AculeleEngine::process(float* left, float* right, const OutputBuses& buses,
             body.upper += contact.air;
         }
         const float bodyScale = 0.68f + 0.72f * bodyAmount_;
-        const float monoBody = 0.5f * (body.left + body.right);
-        const float spreadLeft = monoBody + width_ * (body.left - monoBody);
-        const float spreadRight = monoBody + width_ * (body.right - monoBody);
+        float rawDryLeft = body.left;
+        float rawDryRight = body.right;
+        float rawDryUpper = body.upper;
+        if (performanceRealism_.studioMicNearField)
+        {
+            const float inPeak = std::max(
+                std::max(math::Abs(rawDryLeft), math::Abs(rawDryRight)),
+                math::Abs(rawDryUpper));
+            if (inPeak > 0.0f || room_.active || roomAmount_ != 0.0f)
+            {
+                studioMicsActive_ = true;
+                studioMicsQuietSamples_ = 0;
+            }
+            if (studioMicsActive_)
+            {
+                rawDryLeft = stereoNearFieldFilters_[0].Process(
+                    rawDryLeft, stereoNearFieldCues_[0]);
+                rawDryRight = stereoNearFieldFilters_[1].Process(
+                    rawDryRight, stereoNearFieldCues_[1]);
+                rawDryUpper = monoNearFieldFilter_.Process(
+                    rawDryUpper, monoNearFieldCue_);
+                for (auto& nf : stereoNearFieldFilters_)
+                    for (std::size_t k = 0; k < spatial::kNearFieldSections; ++k)
+                    {
+                        nf.ic1[k] = math::FlushTiny(nf.ic1[k], 1.0e-20f);
+                        nf.ic2[k] = math::FlushTiny(nf.ic2[k], 1.0e-20f);
+                    }
+                for (std::size_t k = 0; k < spatial::kNearFieldSections; ++k)
+                {
+                    monoNearFieldFilter_.ic1[k] = math::FlushTiny(monoNearFieldFilter_.ic1[k], 1.0e-20f);
+                    monoNearFieldFilter_.ic2[k] = math::FlushTiny(monoNearFieldFilter_.ic2[k], 1.0e-20f);
+                }
+                rawDryLeft = static_cast<float>(
+                    stereoProximity_[0].Process(static_cast<double>(rawDryLeft)));
+                rawDryRight = static_cast<float>(
+                    stereoProximity_[1].Process(static_cast<double>(rawDryRight)));
+            }
+        }
+        const float monoBody = 0.5f * (rawDryLeft + rawDryRight);
+        const float spreadLeft = monoBody + width_ * (rawDryLeft - monoBody);
+        const float spreadRight = monoBody + width_ * (rawDryRight - monoBody);
         // A material, construction or Picking change reaches the reference
         // over the same smoothing as the output control, so it never steps a
         // ringing instrument; the mono microphone's own reference glides
@@ -12121,7 +12911,7 @@ void AculeleEngine::process(float* left, float* right, const OutputBuses& buses,
         // whole host samples; this is scheduling, not a circuit component.
         const float loadedPiezo = piezoTransport_;
         piezoTransport_ = nextPiezo;
-        const float idlePeak = std::max(
+        float idlePeak = std::max(
             std::max(math::Abs(body.left), math::Abs(body.right)),
             std::max(math::Abs(body.upper), math::Abs(loadedPiezo)));
         if (piezo != nullptr)
@@ -12141,14 +12931,18 @@ void AculeleEngine::process(float* left, float* right, const OutputBuses& buses,
         // Capture crossfade and Piezo Mix sum the two sensors as the
         // instrument moved them, at every sample rate. Main is fifteen samples
         // later than the strings for every Capture.
-        float monoMic = radiationReferenceGain * monoReference_ * outputGain_
-            * (bodyScale * body.upper + 0.0f);
+        float monoDry = radiationReferenceGain * monoReference_
+            * (bodyScale * rawDryUpper + 0.0f);
+        float monoMic = outputGain_ * monoDry;
         // The room around the microphones (RoomAmbience): fed the pair's mid
         // signal through the send, its field spread by Width as the pair is,
         // and heard by the mono microphone at that one's own reference. It
         // never reaches the piezo. Zero sends nothing and, once the room has
         // rung out, costs nothing and changes no bit.
         float roomPeak = 0.0f;
+        float wetOutLeft = 0.0f;
+        float wetOutRight = 0.0f;
+        float wetOutMono = 0.0f;
         {
             const float target = clamp(targetParameters_.room, 0.0f, 1.0f);
             roomAmount_ = control::SettlingGlide(roomAmount_, target, parameterSmoothing_);
@@ -12177,11 +12971,60 @@ void AculeleEngine::process(float* left, float* right, const OutputBuses& buses,
                 const float wetSide = performanceRealism_.roomBassCoherence
                     ? width_ * room_.coherentSide(0.5f * (wetLeft - wetRight))
                     : 0.5f * width_ * (wetLeft - wetRight);
-                outputLeft += outputGain_ * (wetMid + wetSide);
-                outputRight += outputGain_ * (wetMid - wetSide);
-                monoMic += 1.41421356f * wetMid * monoReference_
-                    / std::max(outputReference_, 1.0e-6f) * outputGain_;
+                wetOutLeft = wetMid + wetSide;
+                wetOutRight = wetMid - wetSide;
+                wetOutMono = 1.41421356f * wetMid * monoReference_
+                    / std::max(outputReference_, 1.0e-6f);
+                if (!performanceRealism_.studioMicNearField)
+                {
+                    outputLeft += outputGain_ * wetOutLeft;
+                    outputRight += outputGain_ * wetOutRight;
+                    monoMic += wetOutMono * outputGain_;
+                }
                 roomPeak = std::max(math::Abs(wetLeft), math::Abs(wetRight));
+            }
+        }
+        if (performanceRealism_.studioMicNearField)
+        {
+            if (studioMicsActive_)
+            {
+                const float capsuleLeft = static_cast<float>(
+                    stereoMics_[0].Process(static_cast<double>(reference * dryLeft),
+                                           static_cast<double>(wetOutLeft)));
+                const float capsuleRight = static_cast<float>(
+                    stereoMics_[1].Process(static_cast<double>(reference * dryRight),
+                                           static_cast<double>(wetOutRight)));
+                const float capsuleMono = static_cast<float>(
+                    monoMicCapsule_.Process(static_cast<double>(monoDry),
+                                            static_cast<double>(wetOutMono)));
+                if (controlCounter_ == 0)
+                {
+                    stereoMics_[0].FlushTiny(1.0e-20);
+                    stereoMics_[1].FlushTiny(1.0e-20);
+                    monoMicCapsule_.FlushTiny(1.0e-20);
+                }
+                outputLeft = outputGain_ * capsuleLeft;
+                outputRight = outputGain_ * capsuleRight;
+                monoMic = outputGain_ * capsuleMono;
+                const float capsulePeak = std::max(
+                    std::max(math::Abs(capsuleLeft), math::Abs(capsuleRight)),
+                    math::Abs(capsuleMono));
+                idlePeak = std::max(idlePeak, capsulePeak);
+                if (body.left == 0.0f && body.right == 0.0f && body.upper == 0.0f
+                    && !room_.active && roomAmount_ == 0.0f
+                    && capsulePeak < 1.0e-12f)
+                {
+                    if (++studioMicsQuietSamples_ >= static_cast<int>(0.05 * sampleRate_))
+                        resetStudioMicrophones();
+                }
+                else
+                    studioMicsQuietSamples_ = 0;
+            }
+            else
+            {
+                outputLeft = 0.0f;
+                outputRight = 0.0f;
+                monoMic = 0.0f;
             }
         }
         {
@@ -12301,7 +13144,7 @@ void AculeleEngine::processIdleFlush(float samplePeak) noexcept
     // Flushed with nothing held, the instrument is at rest until it sounds.
     if (idleFlushed_ && !idleFlushHeld_)
         return;
-    bool idle = !handGestures_.active();
+    bool idle = !handGestures_.active() && !pluckWoodyGestures_.Active();
     bool held = false;
     for (const auto& voice : voices_)
     {
@@ -12410,6 +13253,8 @@ float AculeleEngine::getLastBridgeBodyForce() const noexcept
 
 float AculeleEngine::getLastPiezoVoltage() const noexcept
 {
+    if (performanceRealism_.ukuleleFleshSaddlePvdf)
+        return lastPvdfJackVolts_;
     return static_cast<float>(piezoPreamp_.GetProbe().jack);
 }
 
@@ -12420,6 +13265,10 @@ double AculeleEngine::getPiezoNewtonsPerUnit() const noexcept
 
 AculeleEngine::PiezoProbe AculeleEngine::getLastPiezoProbe() const noexcept
 {
+    if (performanceRealism_.ukuleleFleshSaddlePvdf)
+        return { lastPvdfOpenVolts_, lastPvdfJackVolts_,
+                 static_cast<float>(pvdfChargeAmp_.NodeVoltage()),
+                 lastPvdfOutputVolts_ };
     const auto probe = piezoPreamp_.GetProbe();
     return { static_cast<float>(probe.openCircuit), static_cast<float>(probe.jack),
              static_cast<float>(probe.bufferInput), static_cast<float>(probe.gainStageDrive) };

@@ -253,6 +253,10 @@ if(BUILD_TESTING)
     target_link_libraries(AculeleFingerLookaheadTests PRIVATE AculeleDSP)
     add_test(NAME Aculele.FingerLookahead COMMAND AculeleFingerLookaheadTests)
 
+    add_executable(AculelePhysicalRealismUpgradesTests Tests/PhysicalRealismUpgradesTests.cpp)
+    target_link_libraries(AculelePhysicalRealismUpgradesTests PRIVATE AculeleDSP)
+    add_test(NAME Aculele.PhysicalRealismUpgrades COMMAND AculelePhysicalRealismUpgradesTests)
+
     # U11: every control reaches held and new notes after long play.
     add_executable(AculeleParameterReachTests Tests/ParameterReachTests.cpp)
     target_link_libraries(AculeleParameterReachTests PRIVATE AculeleDSP Threads::Threads)

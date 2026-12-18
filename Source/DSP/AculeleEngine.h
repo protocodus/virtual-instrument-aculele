@@ -12,6 +12,7 @@
 #include "HandGestures.h"
 #include "OutputStage.h"
 #include "PerformanceRealism.h"
+#include "ProtocodusDSP/Circuits/PiezoChargeAmp.h"
 #include "ProtocodusDSP/Circuits/PiezoPreamp.h"
 #include "ProtocodusDSP/Circuits/PiezoSaddle.h"
 #include "ProtocodusDSP/Filters/AxialStretch.h"
@@ -23,13 +24,20 @@
 #include "ProtocodusDSP/Filters/StereoContour.h"
 #include "ProtocodusDSP/Filters/StringLoss.h"
 #include "ProtocodusDSP/Filters/Thiran.h"
+#include "ProtocodusDSP/Filters/TptStateVariable.h"
 #include "ProtocodusDSP/Filters/WaveguideContact.h"
 #include "ProtocodusDSP/Filters/WaveguideStorage.h"
 #include "ProtocodusDSP/Math/Complex.h"
+#include "ProtocodusDSP/Microphones/Microphone.h"
+#include "ProtocodusDSP/Microphones/ProximityMotion.h"
 #include "ProtocodusDSP/Modal/BridgeMobility.h"
 #include "ProtocodusDSP/Modal/BridgeResponse.h"
 #include "ProtocodusDSP/Modal/ForceMomentBank.h"
+#include "ProtocodusDSP/Modal/FretboardAdmittance.h"
+#include "ProtocodusDSP/Pickups/ContinuousPluckRelease.h"
+#include "ProtocodusDSP/Physics/SavOscillator.h"
 #include "ProtocodusDSP/Reverbs/AcousticCaptureRoom.h"
+#include "ProtocodusDSP/Spatial/NearField.h"
 
 #include <array>
 #include <algorithm>
@@ -731,10 +739,22 @@ private:
         // SZ: the junction's current unweighted normal-port impedance sum,
         // including its retained tail branches and its held load at rest.
         // This changes the observation filter, not the mechanical junction.
-        static constexpr double saddleMass = 3.8e-3;
-        static constexpr double elementHz = 6000.0;
-        static constexpr double elementLoss = 1.0 / 18.0;
-        static constexpr double bridgeConductance = 0.009;
+        static constexpr double guitarSaddleMass = 3.8e-3;  // [sibling] Acustra 72x3x9.5 mm bone guitar saddle (kg)
+        static constexpr double ukuleleSaddleMass = 1.5e-3; // [estimate] 53x2.6x6.0 mm bone ukulele saddle at 1.9 g/cm^3 -> 1.57 g ~ 1.5 g (kg)
+        static constexpr double saddleMass = guitarSaddleMass;
+        static constexpr double elementHz = 6000.0;         // [reported] under-saddle sensor seat resonance (5-7 kHz band)
+        static constexpr double elementLoss = 1.0 / 18.0;   // [reported] Zollner 2005 ch.6 rig Q = 18 material loss bound
+        static constexpr double bridgeConductance = 0.009;  // [reported] Elie et al. Forum Acusticum 2011 rosewood ukulele bridge G_c (s/kg)
+        // Bonded under-saddle PVDF film + OPA1642 charge-amplifier constants
+        // (Measurement Specialties Piezo Film Technical Manual Table 1 [spec];
+        // TI SLOA033A / OPA1642 SBOS484D [spec]).
+        static constexpr double pvdfPatchLengthMetres = 0.050;  // [estimate] 50 mm active PVDF strip spanning 40 mm G-to-A saddle slot (m)
+        static constexpr double pvdfPatchWidthMetres = 0.0024;  // [estimate] 2.4 mm ukulele saddle slot width (m)
+        static constexpr double pvdfChargePerNewton = 35.0e-12; // [estimate] confined PVDF saddle-compression charge sensitivity (C/N; d33=-33 pC/N, d31=23 pC/N [spec])
+        static constexpr double pvdfFeedbackCap = 1.0e-9;       // [estimate] 1.0 nF C0G feedback capacitor -> 0.035 V/N midband gain (F)
+        static constexpr double pvdfFeedbackRes = 4.7e6;        // [estimate] 4.7 MOhm feedback bias resistor -> 33.9 Hz high-pass corner (Ohm)
+        static constexpr double pvdfCableCap = 120.0e-12;       // [estimate] 120 pF internal shielded saddle-to-preamp coax (F)
+        static constexpr double pvdfVoltsPerNewton = pvdfChargePerNewton / pvdfFeedbackCap;
         // 6. The level match to the stereo microphones
         // (Tools/CalibratePiezo.py): the median BS.1770 loudness difference.
         // It sits on the output reference, so a later change to the
@@ -749,10 +769,12 @@ private:
     // samples of numerical delay are included in outputLatency above.
     using PiezoSaddleFilter = protocodus::dsp::circuits::PiezoSaddle::Delayed;
     static constexpr int piezoSaddleTaps = PiezoSaddleFilter::taps;
+    static constexpr int piezoElectricalLatencySamples = protocodus::dsp::circuits::PiezoPreamp::latencySamples;
     static_assert(outputLatency == PiezoSaddleFilter::latencySamples
-        + protocodus::dsp::circuits::PiezoPreamp::latencySamples + 1);
+        + piezoElectricalLatencySamples + 1);
     static PiezoSaddleFilter designPiezoSaddle(double sampleRate,
-                                               double stringImpedanceSum) noexcept;
+                                               double stringImpedanceSum,
+                                               bool ukuleleSaddle = true) noexcept;
     static constexpr int piezoSaddleBankHalf = 32;
     static constexpr int piezoSaddleBankSize = 2 * piezoSaddleBankHalf + 1;
     void preparePiezoSaddleBank() noexcept;
@@ -916,6 +938,9 @@ private:
         float appliedReleaseGain { 1.0f };
         float requestedReleaseGain { 1.0f };
         float releaseGainStep { 0.0f };
+        // Zero-mean AC fractional delay modulation (samples) driven by two-way
+        // SAV nonlinear tension bloom (Mechanism E). Zero when inactive.
+        float tensionDelayMod { 0.0f };
 
         // A local soft hand contact scatters travelling-wave increments,
         // not displacement samples. Integrating its two outgoing waves
@@ -1507,6 +1532,12 @@ private:
         // control update. Reuse it until the next Pick meets a new string
         // configuration; refreshing it must not reset a retained wave.
         VoiceConfigurationKey referencePickConfigurationKey {};
+        // Two-way Kirchhoff-Carrier nonlinear tension bloom state (Mechanism E).
+        float instantSlopeEnergy { 0.0f };
+        float tensionBloomScale { 0.0f };
+        float tensionBloomDc { 0.0f };
+        float tensionBloomMod { 0.0f };
+        protocodus::dsp::physics::SavNonlinearOscillator tensionBloomSav {};
         StringAxialForce stringAxialForce {};
         std::array<float, maximumLegatoContactSamples + 1> legatoContactPulse {};
         std::array<float, maximumLegatoContactSamples + 1> tailLegatoContactPulse {};
@@ -1752,6 +1783,9 @@ private:
                                     float position, float aperture,
                                     double width, double slipPole,
                                     float period) noexcept;
+    void writeContinuousFleshRelease(StringLoop& loop, int length, float height,
+                                     float position, float aperture, int modes,
+                                     double slipPole, float period) noexcept;
     double plectrumSlipPole(const Voice& voice, float releasedAmplitude,
                             float heldDistance, float soundingLength,
                             float scaleLength, float edgeRadius) const noexcept;
@@ -1919,6 +1953,15 @@ private:
     float renderPiezo(float force) noexcept;
     void resetPiezo() noexcept;
     void configurePiezoUnit() noexcept;
+    [[nodiscard]] float activeBreakAngleProjection() const noexcept;
+    void prepareNeckAdmittance() noexcept;
+    void updateNeckPort(int stringIndex, float speakingLength, float impedance) noexcept;
+    [[nodiscard]] float neckPhaseDelaySamples(float frequency, int stringIndex,
+                                              float speakingLength, float impedance) const noexcept;
+    void triggerWoodyAttackContact(const Voice& voice, int stringIndex,
+                                   float velocity, bool nailContact) noexcept;
+    void prepareStudioMicrophones() noexcept;
+    void resetStudioMicrophones() noexcept;
     float nextNoise(Voice& voice) noexcept;
     void processIdleFlush(float samplePeak) noexcept;
     void applyPendingBridge(bool fade) noexcept;
@@ -2172,14 +2215,46 @@ private:
     std::array<float, piezoSaddleTaps> piezoSaddleInput_ {};
     std::array<float, 2> piezoSaddleOutput_ {};
     protocodus::dsp::circuits::PiezoPreamp piezoPreamp_ {};
+    protocodus::dsp::circuits::ReferenceChargeAmp pvdfChargeAmp_ {};
+    std::array<float, piezoElectricalLatencySamples> pvdfLatencyLine_ {};
+    int pvdfLatencyIndex_ { 0 };
     double piezoOutputScale_ { 0.0 };
+    double pvdfOutputScale_ { 0.0 };
     double piezoNewtonsPerUnit_ { 0.0 };
     float piezoForceFloor_ { 0.0f };
     float piezoSaddleFloor_ { 0.0f };
+    float lastPvdfOpenVolts_ { 0.0f };
+    float lastPvdfJackVolts_ { 0.0f };
+    float lastPvdfOutputVolts_ { 0.0f };
     // Main's and the Piezo output's shared output stages.
     protocodus::OutputStage<2> mainOutput_;
     protocodus::OutputStage<1> piezoOutput_;
     HandGestureSource handGestures_ {};
+    static constexpr std::size_t neckModeCount = 4;
+    using NeckAdmittance = protocodus::dsp::modal::FretboardAdmittance<neckModeCount, stringCount>;
+    static constexpr std::uint64_t woodyAttackGestureSeed = 0x517cc1b727220a95ULL;
+    protocodus::dsp::oscillators::ContactGestures<8> pluckWoodyGestures_ {};
+    protocodus::dsp::filters::TptSvfCoefficients<double> woodySvfCoeffs_ {};
+    std::array<std::array<double, 6>, 2> woodySvfStates_ {};
+    NeckAdmittance neckAdmittance_ {};
+    std::array<float, stringCount> neckDisplacement_ {};
+    std::array<FixedDerivative, stringCount> neckVelocityDerivatives_ {};
+    float neckLeakPole_ { 0.995f };
+    float tensionBloomDcPole_ { 0.995f };
+    float tensionBloomSlew_ { 0.25f };
+    std::array<protocodus::dsp::microphones::Microphone, 2> stereoMics_ {};
+    protocodus::dsp::microphones::Microphone monoMicCapsule_ {};
+    std::array<protocodus::dsp::microphones::ProximityMotion, 2> stereoProximity_ {};
+    protocodus::dsp::microphones::ProximityMotion monoProximity_ {};
+    protocodus::dsp::spatial::NearField nearFieldDesigner_ {};
+    std::array<protocodus::dsp::spatial::NearFieldCue, 2> stereoNearFieldCues_ {};
+    protocodus::dsp::spatial::NearFieldCue monoNearFieldCue_ {};
+    std::array<protocodus::dsp::spatial::NearField::Filter, 2> stereoNearFieldFilters_ {};
+    protocodus::dsp::spatial::NearField::Filter monoNearFieldFilter_ {};
+    float stereoDiffuseGain_ { 1.0f };
+    float monoDiffuseGain_ { 1.0f };
+    bool studioMicsActive_ { false };
+    int studioMicsQuietSamples_ { 0 };
     int preparedDispersionSlot_ { 0 };
     bool preparingDispersion_ { false };
     int preparedDispersionCountdown_ { 0 };

@@ -44,9 +44,9 @@ struct AculeleEngineTestAccess
         engine.piezoSaddle_ = {};
         engine.piezoSaddle_.b[0] = 1.0f;
     }
-    static auto saddle(double rate, double impedance)
+    static auto saddle(double rate, double impedance, bool ukuleleSaddle = false)
     {
-        return AculeleEngine::designPiezoSaddle(rate, impedance);
+        return AculeleEngine::designPiezoSaddle(rate, impedance, ukuleleSaddle);
     }
     static float axialScale(AculeleEngine& engine)
     {
@@ -57,6 +57,10 @@ struct AculeleEngineTestAccess
     static void axialTension(AculeleEngine& engine, float newtons)
     {
         engine.renderPiezo(newtons * axialScale(engine));
+    }
+    static void injectDirectPiezo(AculeleEngine& engine, float newtons)
+    {
+        engine.renderPiezo(newtons / static_cast<float>(engine.piezoNewtonsPerUnit_));
     }
     static float lastStretch(const AculeleEngine& engine)
     {
@@ -211,9 +215,12 @@ std::complex<double> interpolate(const Reference& reference, double hz)
     return std::polar(magnitude, (1.0 - t) * phase0 + t * phase1);
 }
 
-std::unique_ptr<aculele::AculeleEngine> engineAt(int rate)
+std::unique_ptr<aculele::AculeleEngine> engineAt(int rate, bool pvdf = false)
 {
     auto engine = std::make_unique<aculele::AculeleEngine>();
+    aculele::PerformanceRealism realism {};
+    realism.ukuleleFleshSaddlePvdf = pvdf;
+    engine->setPerformanceRealism(realism);
     engine->setParameters(aculele::EngineParameters {});
     engine->prepare(rate, 64);
     Access::bypassSaddle(*engine);
@@ -334,12 +341,12 @@ void testUnitsAndLatency()
 void testCalibrationForceUnits()
 {
     auto engine = std::make_unique<aculele::AculeleEngine>();
+    aculele::PerformanceRealism legacyRealism {};
+    legacyRealism.ukuleleFleshSaddlePvdf = false;
+    engine->setPerformanceRealism(legacyRealism);
     engine->prepare(48000, 1);
     // A known one-newton longitudinal tension increment projects onto the
-    // normal sensor by -sin(12 degrees), then gives 0.2 V/N open circuit.
-    // This is an independent dimensional port check, including the setup
-    // calibration's reachable guarded range; it does not assert a new
-    // reciprocal longitudinal mechanical model.
+    // normal sensor by -sin(12 degrees) (legacy guitar break angle), then gives 0.2 V/N open circuit.
     const double projected = -std::sin(12.0 * pi / 180.0);
     for (float displacement : { 0.0f, 1e-8f, 1e-6f, 1e-5f, 1e-4f,
             aculele::fittedPhysicalCalibration.steelDisplacementScaleMetres, 0.04f })
@@ -373,6 +380,78 @@ void testCalibrationForceUnits()
         }
     }
     std::cout << "Axial/piezo force units agree across displacement calibration0..0.04m\n";
+}
+
+void testUkulelePvdfAndBreakAngle()
+{
+    using ReferencePatch = protocodus::dsp::circuits::ReferencePVDFPatch;
+    using ReferenceAmp = protocodus::dsp::circuits::ReferenceChargeAmp;
+    const ReferencePatch patch {
+        Design::pvdfPatchLengthMetres, Design::pvdfPatchWidthMetres
+    };
+    ReferenceAmp::Components parts {};
+    parts.feedbackCapacitance = Design::pvdfFeedbackCap;
+    parts.feedbackResistance = Design::pvdfFeedbackRes;
+    parts.cableCapacitance = Design::pvdfCableCap;
+
+    // 1. Default physical ~22-degree ukulele tie-bar break angle and 1.5 g saddle
+    for (int rate : { 44100, 48000, 96000, 192000 })
+    {
+        auto engine = engineAt(rate, true);
+        const double projected22 = -std::sin(22.0 * pi / 180.0);
+        Access::axialTension(*engine, 1.0f);
+        const auto probe = engine->getLastPiezoProbe();
+        const double expectedOpen = (Design::pvdfChargePerNewton * projected22) / patch.Capacitance();
+        expect(std::abs(probe.openCircuit - expectedOpen) < 1.0e-5,
+               "PVDF 22-deg open-circuit volts disagree at " + std::to_string(rate));
+
+        // 2. Verify ReferenceChargeAmp response + 7-sample electrical latency alignment
+        ReferenceAmp refAmp;
+        refAmp.Configure(static_cast<double>(rate), patch, parts);
+        auto fresh = engineAt(rate, true);
+        bool matches = true;
+        for (int sample = 0; sample < 256; ++sample)
+        {
+            const float newtons = static_cast<float>(0.5 * std::sin(2.0 * pi * 440.0 * sample / rate));
+            const double chainOut = Access::chain(*fresh, newtons);
+            const double directVolts = -refAmp.ProcessCharge(Design::pvdfChargePerNewton * newtons);
+            const double outVolts = fresh->getLastPiezoProbe().gainStageDrive;
+            matches = matches && std::isfinite(chainOut)
+                   && std::abs(outVolts - directVolts) < 1.0e-5;
+        }
+        expect(matches, "PVDF ReferenceChargeAmp disagrees with standalone reference at " + std::to_string(rate));
+
+        // 3. 1.5 g ukulele bone saddle matches its independent analog transfer
+        const double omega0 = 2.0 * pi * Design::elementHz;
+        const double k = Design::ukuleleSaddleMass * omega0 * omega0;
+        const double cm = k / (18.0 * omega0);
+        const auto filter = Access::saddle(rate, 0.55709, true);
+        double worstDb = 0.0, worstPhase = 0.0;
+        const double top = std::min(12000.0, 0.45 * rate);
+        for (int point = 0; point < 256; ++point)
+        {
+            const double f = 20.0 * std::pow(top / 20.0, point / 255.0);
+            const std::complex<double> s { 0.0, 2.0 * pi * f };
+            const auto zk = k / s + cm;
+            const auto q = 1.0 / (Design::ukuleleSaddleMass * s + 0.55709) + Design::bridgeConductance;
+            const auto analogUke = zk * q / (1.0 + zk * q);
+            const auto z = std::polar(1.0, -2.0 * pi * f / rate);
+            std::complex<double> num {}, power { 1.0, 0.0 };
+            for (float b : filter.b) { num += double(b) * power; power *= z; }
+            const auto digital = num / (1.0 + double(filter.a1) * z + double(filter.a2) * z * z);
+            const auto ratio = digital * std::polar(1.0, 2.0 * pi * f * 7.0 / rate) / analogUke;
+            worstDb = std::max(worstDb, std::abs(decibels(std::abs(ratio))));
+            worstPhase = std::max(worstPhase, std::abs(std::arg(ratio)) * 180.0 / pi);
+        }
+        expect(worstDb <= 0.35 && worstPhase <= 2.0,
+               "1.5 g ukulele saddle departs from analog transfer at " + std::to_string(rate));
+
+        // 4. NaN / Inf guard and reset clean silence
+        Access::injectDirectPiezo(*fresh, std::numeric_limits<float>::quiet_NaN());
+        expect(fresh->getLastPiezoVoltage() == 0.0f && Access::chain(*fresh, 0.0f) == 0.0f,
+               "PVDF path failed non-finite input guard");
+    }
+    std::cout << "Ukulele PVDF charge amp + 22 deg break angle + 1.5 g saddle verified\n";
 }
 
 std::complex<double> analogSaddle(double frequency, double impedance)
@@ -898,6 +977,7 @@ int main(int argc, char** argv)
     if (wanted("dc")) testOperatingPoint();
     if (wanted("units")) testUnitsAndLatency();
     if (wanted("units")) testCalibrationForceUnits();
+    if (wanted("pvdf") || wanted("units")) testUkulelePvdfAndBreakAngle();
     if (wanted("saddle")) testSaddleFilter();
     if (wanted("routing")) testOutputRouting();
     if (wanted("small")) testSmallSignal();

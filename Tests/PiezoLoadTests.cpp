@@ -18,10 +18,16 @@ namespace aculele
 {
 struct AculeleEngineTestAccess
 {
-    static auto direct(double rate, double z)
-    { return AculeleEngine::designPiezoSaddle(rate, z); }
+    static auto direct(double rate, double z, bool ukuleleSaddle = true)
+    { return AculeleEngine::designPiezoSaddle(rate, z, ukuleleSaddle); }
     static auto filter(const AculeleEngine& e) { return e.piezoSaddle_; }
     static auto bank(const AculeleEngine& e) { return e.piezoSaddleBank_; }
+    static double saddleMass(const AculeleEngine& e)
+    {
+        return e.performanceRealism_.ukuleleFleshSaddlePvdf
+            ? AculeleEngine::PiezoDesign::ukuleleSaddleMass
+            : AculeleEngine::PiezoDesign::guitarSaddleMass;
+    }
     static void prepareBankAt(AculeleEngine& e, double rate)
     {
         // The bank is independent of delay storage. Exercise the extended
@@ -98,20 +104,24 @@ std::complex<double> response(const Filter& f, double hz, double rate)
     return b / (1.0 + double(f.a1) * z + double(f.a2) * z * z);
 }
 
-std::complex<double> analog(double hz, double load)
+std::complex<double> analog(double hz, double load, double mass = 0.0015)
 {
     // Independent component relation; no fitted coefficient is used here.
     const std::complex<double> s { 0.0, 2.0 * pi * hz };
     const double omega = 2.0 * pi * 6000.0;
-    const double k = 0.0038 * omega * omega;
+    const double k = mass * omega * omega;
     const auto seat = k / s + k / (18.0 * omega);
-    const auto mobility = 1.0 / (0.0038 * s + load) + 0.009;
+    const auto mobility = 1.0 / (mass * s + load) + 0.009;
     return seat * mobility / (1.0 + seat * mobility);
 }
 
-void bankAccuracy()
+void bankAccuracy(bool ukuleleSaddle)
 {
     auto engine = std::make_unique<Engine>();
+    aculele::PerformanceRealism realism {};
+    realism.ukuleleFleshSaddlePvdf = ukuleleSaddle;
+    engine->setPerformanceRealism(realism);
+    const double mass = Access::saddleMass(*engine);
     for (int rate : { 8000, 16000, 44100, 48000, 96000, 192000, 384000, 768000 })
     {
         Access::prepareBankAt(*engine, rate);
@@ -123,7 +133,7 @@ void bankAccuracy()
                "default Concert/Nylon/Standard load anchor changed");
         Access::select(*engine, float(anchor));
         const auto anchorFilter = Access::filter(*engine);
-        const auto directAnchor = Access::direct(rate, anchor);
+        const auto directAnchor = Access::direct(rate, anchor, ukuleleSaddle);
         expect(anchorFilter.b == directAnchor.b && anchorFilter.a1 == directAnchor.a1
                    && anchorFilter.a2 == directAnchor.a2,
                "default anchor is not an exact directly designed filter");
@@ -156,14 +166,14 @@ void bankAccuracy()
             // Direct fits at every eighth interval midpoint isolate the
             // bank interpolation error from the existing analog fit error.
             const bool compareDirect = point % 32 == 2;
-            const auto direct = compareDirect ? Access::direct(rate, float(load)) : f;
+            const auto direct = compareDirect ? Access::direct(rate, float(load), ukuleleSaddle) : f;
             const double top = std::min(20000.0, 0.45 * rate);
             for (int bin = 0; bin <= 256; ++bin)
             {
                 const double hz = 20.0 * std::pow(top / 20.0, bin / 256.0);
                 const auto digital = response(f, hz, rate);
                 const auto ratio = digital * std::polar(1.0, 2.0*pi*hz*7.0/rate)
-                    / analog(hz, float(load));
+                    / analog(hz, float(load), mass);
                 const double db = std::abs(20.0 * std::log10(std::abs(ratio)));
                 if (hz <= 12000.0 || rate >= 88200) worstDb = std::max(worstDb, db);
                 else worstTop = std::max(worstTop, db);
@@ -336,7 +346,7 @@ void historiesAndIsolation()
 
 int main()
 {
-    bankAccuracy(); liveControls(); historiesAndIsolation();
+    bankAccuracy(true); bankAccuracy(false); liveControls(); historiesAndIsolation();
     if (failures == 0) std::puts("All Aculele live piezo load tests passed");
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

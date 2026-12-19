@@ -968,7 +968,9 @@ private:
                                       bool transition,
                                       int transitionSamples = 0) noexcept;
         void resetFilterStates() noexcept;
-        void reset() noexcept;
+        // lineClear: the caller knows nothing has written the line since
+        // its last reset, so it is all zeros already and is not filled again.
+        void reset(bool lineClear = false) noexcept;
         // The wave and every filter's memory of it to exact rest. What the
         // loop is - its delay, losses, dispersion, hand contact and their
         // transitions - stays (processIdleFlush).
@@ -1738,8 +1740,9 @@ private:
     [[nodiscard]] float mpePressureFor(const Voice& voice) const noexcept;
     [[nodiscard]] float vibratoSemitones(const Voice& voice,
                                          float speakingLength) const noexcept;
+    // linesClear: configureVoice has just reset both loops for this pluck.
     void initialisePluck(Voice& voice, int stringIndex, float velocity,
-                         bool merge = false) noexcept;
+                         bool merge = false, bool linesClear = false) noexcept;
     // Scale every state a string's two loops store of the travelling wave -
     // the delay line and each filter's memory - by gain.
     static void scaleStoredWaves(Voice& voice, float gain) noexcept;

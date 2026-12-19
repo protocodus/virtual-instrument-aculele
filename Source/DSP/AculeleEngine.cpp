@@ -2501,14 +2501,15 @@ void AculeleEngine::StringLoop::resetFilterStates() noexcept
     tensionDelayMod = 0.0f;
 }
 
-void AculeleEngine::StringLoop::reset() noexcept
+void AculeleEngine::StringLoop::reset(bool lineClear) noexcept
 {
     // Nothing is left sounding to hand over.
     if (thirdDispersionRetiring)
         retireThirdDispersion();
     if (secondDispersionRetiring)
         retireSecondDispersion();
-    delay.fill(0.0f);
+    if (!lineClear)
+        delay.fill(0.0f);
     writeIndex = 0;
     setCurrentDelay(currentDelay);
     resetFilterStates();
@@ -6371,7 +6372,8 @@ void AculeleEngine::beginStrum(int strokeSpanSamples,
 }
 
 void AculeleEngine::initialisePluck(Voice& voice, int stringIndex,
-                                    float velocity, bool merge) noexcept
+                                    float velocity, bool merge,
+                                    bool linesClear) noexcept
 {
     const float v = clamp(velocity, 0.001f, 1.0f);
     voice.repluckForceGain = 1.0f;
@@ -6943,7 +6945,9 @@ void AculeleEngine::initialisePluck(Voice& voice, int stringIndex,
     for (int polarisation = 0; polarisation < 2; ++polarisation)
     {
         auto& loop = voice.loops[static_cast<std::size_t>(polarisation)];
-        loop.reset();
+        // A pluck configureVoice has just cleared (firePluck) skips filling
+        // the 32-128 KB line with zeros a second time.
+        loop.reset(linesClear);
         loop.setCurrentDelay(loop.targetDelay);
         const int length = std::clamp(
             static_cast<int>(math::Round(loop.targetDelay)), 8,
@@ -9882,13 +9886,18 @@ void AculeleEngine::firePluck(Voice& voice, int stringIndex) noexcept
     voice.noteDetuneCents = noteDetuneRangeCents * parameters_.detune
         * math::SignedXorShift32(voice.noteDetuneState)
         + frettingPitchCents(voice, stringIndex, voice.midiNote);
-    if (repluck || scheduled || voice.noteDetuneCents != previousDetune)
+    const bool reconfigure = repluck || scheduled
+        || voice.noteDetuneCents != previousDetune;
+    if (reconfigure)
     {
         // Repeated Pick releases refresh reference-rate geometry while their
         // existing waves and histories continue. Fresh contacts start tuned.
         configureVoice(voice, stringIndex, voice.midiNote, !merge, true);
     }
-    initialisePluck(voice, stringIndex, voice.velocity, merge);
+    // A clearing configureVoice always resets both loops, and nothing
+    // writes their lines between it and initialisePluck's own reset.
+    initialisePluck(voice, stringIndex, voice.velocity, merge,
+                    reconfigure && !merge);
     voice.stringAxialForce.lineRewritten();
     voice.attackFired = true;
     if (merge)

@@ -255,6 +255,34 @@ void universalSustainAndDamp()
     check(!player->isHoldingDamp() && rms(afterLift.left, 0, 4000) > heldRms * 0.2,
           "releasing G#-1 did not lift the damping hand");
 }
+
+// G#-1 and F0 are held keys. All Notes Off (CC123, and the channel-mode
+// messages that act as it) and All Sound Off (CC120) end every held key,
+// as a host sends them when its transport stops before a key-up arrives:
+// the damping hand lifts and the next stroke frets its strings again,
+// instead of the instrument staying choked or chucked until the key is
+// pressed and let go once more.
+void heldKeyswitchesEndWithAllNotesOff()
+{
+    for (const int controller : { 123, 120 })
+    {
+        auto player = prepare();
+        render(*player, { { 0, 0x90, Performer::keyswitchDamp, 100 },
+                          { 0, 0x90, Performer::keyswitchChuck, 100 } }, 2400);
+        check(player->isHoldingDamp(), "G#-1 did not hold the damping hand");
+        render(*player, { { 0, 0xb0, controller, 0 } }, 2400);
+        check(!player->isHoldingDamp(),
+              controller == 123 ? "All Notes Off left G#-1's damping hand down"
+                                : "All Sound Off left G#-1's damping hand down");
+        const auto played = render(*player, {
+            { 0, 0x90, 60, 100 }, { 0, 0x90, 64, 100 }, { 0, 0x90, 67, 100 } }, 12000);
+        check(player->engine().heldString(64, 1) >= 0,
+              controller == 123 ? "All Notes Off left F0's chuck down"
+                                : "All Sound Off left F0's chuck down");
+        check(rms(played.left, 7200, 12000) > 1.0e-3,
+              "a chord after All Notes/Sound Off stayed choked");
+    }
+}
 } // namespace
 
 int main()
@@ -264,5 +292,6 @@ int main()
     connectedFingers();
     scheduledNotes();
     universalSustainAndDamp();
+    heldKeyswitchesEndWithAllNotesOff();
     return failures == 0 ? 0 : 1;
 }

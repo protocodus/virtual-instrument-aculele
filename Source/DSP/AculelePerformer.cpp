@@ -165,6 +165,18 @@ void Performer::setKeyswitchSustain(bool hold) noexcept
     updatePendingSustain();
 }
 
+// The held keyswitches, F0's chuck and G#-1's damping hand, act on every
+// channel, so All Notes Off or All Sound Off on any channel lets them go,
+// as it does a held note: a host that stops its transport between their
+// key-down and key-up sends those instead of the key-up, and the instrument
+// would otherwise stay chucked or choked until the key was pressed again.
+// The latched keyswitches (direction, the sustain toggles) stay latched.
+void Performer::releaseHeldKeyswitches() noexcept
+{
+    chuck_ = false;
+    setKeyswitchDamp(false);
+}
+
 void Performer::setDampHold(bool hold) noexcept
 {
     panelDampHold_ = hold;
@@ -1398,6 +1410,7 @@ void Performer::dispatchMidiData(const std::uint8_t* data, int size) noexcept
             // All Notes Off itself, and the four channel-mode messages (Omni
             // Off/On, Mono, Poly), which MIDI 1.0 says also act as it.
             engine_.allNotesOff(midiChannel);
+            releaseHeldKeyswitches();
             for (int channel = 1; channel <= 16; ++channel)
                 if (channelIsInControllerScope(midiChannel, channel))
                 {
@@ -1408,6 +1421,7 @@ void Performer::dispatchMidiData(const std::uint8_t* data, int size) noexcept
         else if (controller == 120u)
         {
             engine_.allSoundOff(midiChannel);
+            releaseHeldKeyswitches();
             for (int channel = 1; channel <= 16; ++channel)
                 if (channelIsInControllerScope(midiChannel, channel))
                 {

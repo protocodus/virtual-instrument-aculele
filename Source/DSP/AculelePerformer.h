@@ -105,6 +105,10 @@ public:
     // a key held on keeps its string ringing. E0 is left alone for front
     // ends that carry Acustra's connected-gesture cue there. F#0 through
     // A0 trigger hand noises once at key-down and never own a string.
+    // G-1 toggles the same sustain as D#0. G#-1 is held, like F0: while it
+    // is down the hand lies on all four strings (AculeleEngine::setDampHold),
+    // damping what rings and every stroke played under it. All Notes Off and
+    // All Sound Off on any channel let F0 and G#-1 go.
     enum class StrokeMode { Automatic, Down, Up };
     static constexpr double strumAlternationBeats = 0.75;
     static constexpr double strumPendulumBeats = 4.0;
@@ -371,6 +375,7 @@ private:
     // With heldOnly, only the key-ups of keys held down now, other than a
     // connected gesture's source; the rest stay pending.
     void releasePendingNoteOffs(bool heldOnly = false) noexcept;
+    void releaseHeldKeyswitches() noexcept;
     void gatherChord(int first) noexcept;
     void anticipateHeldNotes() noexcept;
     // How far events are held back now: the gathering window and the

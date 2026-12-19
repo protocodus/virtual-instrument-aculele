@@ -253,6 +253,10 @@ if(BUILD_TESTING)
     target_link_libraries(AculeleFingerLookaheadTests PRIVATE AculeleDSP)
     add_test(NAME Aculele.FingerLookahead COMMAND AculeleFingerLookaheadTests)
 
+    add_executable(AculeleTensionBloomPassivityTests Tests/TensionBloomPassivityTests.cpp)
+    target_link_libraries(AculeleTensionBloomPassivityTests PRIVATE AculeleDSP)
+    add_test(NAME Aculele.TensionBloomPassivity COMMAND AculeleTensionBloomPassivityTests)
+
     add_executable(AculelePhysicalRealismUpgradesTests Tests/PhysicalRealismUpgradesTests.cpp)
     target_link_libraries(AculelePhysicalRealismUpgradesTests PRIVATE AculeleDSP)
     add_test(NAME Aculele.PhysicalRealismUpgrades COMMAND AculelePhysicalRealismUpgradesTests)

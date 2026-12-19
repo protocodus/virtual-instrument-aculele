@@ -119,7 +119,6 @@ namespace modal = protocodus::dsp::modal;
 namespace control = protocodus::dsp::control;
 namespace circuits = protocodus::dsp::circuits;
 namespace oscillators = protocodus::dsp::oscillators;
-namespace physics = protocodus::dsp::physics;
 namespace microphones = protocodus::dsp::microphones;
 namespace spatial = protocodus::dsp::spatial;
 } // namespace
@@ -3345,12 +3344,19 @@ void AculeleEngine::prepare(double sampleRate, int)
         stage.fill(0.0);
     // [estimate] 14 Hz sub-audible displacement integrator leak preventing static DC offset.
     neckLeakPole_ = static_cast<float>(math::Exp(-twoPi * 14.0 / sampleRate_));
-    // [estimate] 18 Hz DC-blocking pole so mean stretch pitch glide stays owned by updateAttackPitch.
+    // The tension bloom's constants (applyTensionBloom), each a time or a
+    // length in seconds, so the same at every rate.
+    // [estimate] 18 Hz high-pass: the stretch's mean, the attack's pitch
+    // glide, stays owned by updateAttackPitch.
     tensionBloomDcPole_ = static_cast<float>(math::Exp(-twoPi * 18.0 / sampleRate_));
-    // [estimate] Passive audio-rate fractional-delay slew bound |d(deltaD)/dt| <= 0.45 < 1.
-    tensionBloomSlew_ = 0.45f * sampleRateRatio_;
-    for (auto& voice : voices_)
-        voice.tensionBloomSav.Prepare(sampleRate_);
+    // [estimate] 0.51 ms: a switched-off or rung-out bloom lets go of the
+    // loop's length as 1.0.0's did at 48 kHz (0.96 a sample), at every rate.
+    tensionBloomRelax_ = static_cast<float>(math::Exp(-1.0 / (0.00051 * sampleRate_)));
+    // [estimate] 20.8 us, one 48 kHz sample: a numerical bound on the
+    // loop's change, about twice the 11.1 us the presets reach on their own
+    // Picking with velocity-127 chords at 44.1-96 kHz. A string the bloom
+    // pumps (PerformanceRealism::twoWayTensionBloom) still reaches it.
+    tensionBloomLimitSamples_ = sampleRateRatio_;
     prepareStudioMicrophones();
     delaySmoothing_ = 1.0f - math::Exp(-1.0f
         / (0.006f * static_cast<float>(sampleRate_)));
@@ -3526,12 +3532,11 @@ void AculeleEngine::resetSoundState() noexcept
     {
         voice.muteIdleDamping = 1.0f;
         voice.stringAxialForce.clear();
-        voice.instantSlopeEnergy = 0.0f;
+        voice.tensionBloomWaveScale = 0.0f;
         voice.tensionBloomScale = 0.0f;
-        voice.tensionBloomSav.SetParameters(physics::SavOscillatorParams {});
-        voice.tensionBloomSav.Reset();
         voice.tensionBloomDc = 0.0f;
         voice.tensionBloomMod = 0.0f;
+        voice.tensionBloomSeed = true;
         for (auto& loop : voice.loops)
             loop.tensionDelayMod = 0.0f;
         voice.releaseStepAge = -1;
@@ -11261,64 +11266,111 @@ ACULELE_NOINLINE void AculeleEngine::designStringAxialForce(Voice& voice, int st
     {
         axial.clear();
         voice.tensionBloomScale = 0.0f;
+        voice.tensionBloomWaveScale = 0.0f;
         return;
     }
     // Use the pickup's guarded force unit even below 0.1 mm excursion.
     axial.forceScale = static_cast<float>(-static_cast<double>(activeBreakAngleProjection())
         / piezoNewtonsPerUnit_);
 
-    // Configure Mechanism E's passive audio-rate Kirchhoff-Carrier SAV tension
-    // bloom oscillator (Risse, Helie & Bilbao, DAFx25 [reported]; Bank & Sujbert,
-    // JASA 117 (2005) [reported]). Driven by instantaneous transverse bridge
-    // slope squared at 2*f0 with damping zeta = 0.55 and zero DC mean so
-    // strong ff plucks/strums radiate harmonic bloom into 1.5-6 kHz proportionally
-    // to (EA - T0) / (2 T0 L^2) with zero tuning drift or limit cycles.
-    const double safeLen = static_cast<double>(length);
-    const double safeTension = std::max(static_cast<double>(tension), 1.0);
-    const double excessRigidity = std::max(rigidity - safeTension, 0.0);
-    const double f0 = math::Sqrt(safeTension / std::max(linearMass, 1.0e-7))
-                    / (2.0 * safeLen);
-    physics::SavOscillatorParams sav {};
-    sav.mass = 1.0; // normalized dimensionless oscillator mass
-    sav.frequencyHz = std::clamp(2.0 * f0, 120.0,
-        std::min(3200.0, 0.22 * sampleRate_)); // [estimate] 2*f0 longitudinal tension-bloom oscillator (Hz)
-    sav.damping = 2.0 * piDouble * sav.frequencyHz * 1.10; // [estimate] zeta = 0.55 passive viscoelastic bloom damping
-    sav.cubicStiffness = 0.5 * piDouble * piDouble * sav.frequencyHz * sav.frequencyHz
-        * (excessRigidity / (safeTension * safeLen * safeLen)); // [reported] scaled hardening term
-    sav.shiftEnergy = 1.0e-4;  // [estimate] SAV gauge shift C0 (J)
-    sav.driftRegRate = 30.0;   // [reported] Risse et al. DAFx25 power-balanced drift regulation (1/s)
-    voice.tensionBloomSav.SetParameters(sav);
-    // Dimensionless delay-modulation scale proportional to pi^2 * (EA - T0) / (4 T0 L^2) [reported].
-    voice.tensionBloomScale = static_cast<float>(
-        0.5 * piDouble * piDouble * excessRigidity / (2.0 * safeTension * safeLen * safeLen));
+    // The tension bloom's scales (applyTensionBloom). With longitudinal
+    // waves the stretch scale is beta rate / c_l per unit integral, where
+    // without them it is beta / (2 L), the Kirchhoff-Carrier tension's:
+    // the unretarded integral times the scale times c_l / (2 L rate) is the
+    // tension in newtons.
+    const double speed = math::Sqrt(rigidity / linearMass);
+    voice.tensionBloomWaveScale = static_cast<float>(
+        speed / (2.0 * static_cast<double>(length) * sampleRate_));
+    voice.tensionBloomScale = 1.0f / std::max(tension, 1.0f);
+}
+
+// The tension bloom (PerformanceRealism::twoWayTensionBloom, Mechanism E).
+// The string's stretch raises its mean tension by the Kirchhoff-Carrier
+// amount, dT = beta Q / L, Q the integral of y_x^2 along it at one instant
+// (bloomTension, from the axial force's cells without their retardation).
+// The longitudinal waves carry the force to the saddle late, but they do
+// not delay the mean: their strain integrates to the ends' displacements,
+// which are zero. A string's wave speed goes as the root of its tension, so
+// its loop shortens by half the fractional rise: dD / D = -dT / (2 T). Q holds a
+// partial pair's sum and difference tones, the strongest at twice the
+// fundamental, so the loop's length swings with the string's own motion and
+// its partials gather sidebands, as a hard stroke's do on a real string
+// (Bank and Sujbert, JASA 117 (2005) 2268). Its mean, the attack's pitch
+// glide, stays with updateAttackPitch: an 18 Hz high-pass takes it out, and
+// a new stretch reference (a pluck, a new fret, a string coming back from
+// the quiet gate) seeds the mean from its first value, so the bloom starts
+// from the length the string has rather than stepping to it.
+//
+// The length follows the stretch in phase, as the tension in the
+// Kirchhoff-Carrier equation does. A lagging tension pumps the string as a
+// parametric drive does: 1.0.0 drove a resonator tuned to the same
+// twice-fundamental frequency, which answered a quarter-cycle late, and a
+// decoupled G4 on the Tenor's fluorocarbon string gained energy; the
+// saddle's retarded stretch, used in place of the mean, lags by the
+// longitudinal trip and grew a Soprano Thumb G4 at 44.1 kHz without bound.
+// In phase it is still not passive on every note, so it is off by default
+// (PerformanceRealism::twoWayTensionBloom, Aculele.TensionBloomPassivity).
+//
+// The loop's change is bounded at tensionBloomLimitSamples_, and a change
+// faster than a sample per sample would read the line backwards; it slews at
+// most 0.45 of one, which is the same rate in seconds per second at every
+// sample rate.
+void AculeleEngine::applyTensionBloom(Voice& voice, bool stretchEvaluated) noexcept
+{
+    const auto& axial = voice.stringAxialForce;
+    float target = 0.0f;
+    if (stretchEvaluated)
+    {
+        const float rise = static_cast<float>(axial.bloomTension) * voice.tensionBloomScale;
+        if (voice.tensionBloomSeed)
+        {
+            voice.tensionBloomDc = rise;
+            voice.tensionBloomSeed = false;
+        }
+        voice.tensionBloomDc += (1.0f - tensionBloomDcPole_) * (rise - voice.tensionBloomDc);
+        target = -0.5f * (rise - voice.tensionBloomDc);
+    }
+    else
+    {
+        // Gated or let go: the stretch is held, so its high-passed part
+        // falls away at the high-pass's own rate.
+        voice.tensionBloomSeed = true;
+        target = voice.tensionBloomMod * tensionBloomDcPole_;
+    }
+    constexpr float maximumSlewSamples = 0.45f;
+    const float maximumStep = maximumSlewSamples / std::max(voice.loops[0].currentDelay, 8.0f);
+    voice.tensionBloomMod += clamp(target - voice.tensionBloomMod, -maximumStep, maximumStep);
+    if (!stretchEvaluated && math::Abs(voice.tensionBloomMod) < 1.0e-9f)
+        voice.tensionBloomMod = 0.0f;
+    for (auto& loop : voice.loops)
+        loop.tensionDelayMod = clamp(voice.tensionBloomMod * loop.currentDelay,
+                                     -tensionBloomLimitSamples_, tensionBloomLimitSamples_);
+}
+
+void AculeleEngine::relaxTensionBloom(Voice& voice) noexcept
+{
+    voice.tensionBloomSeed = true;
+    if (voice.tensionBloomMod != 0.0f)
+    {
+        voice.tensionBloomMod *= tensionBloomRelax_;
+        if (math::Abs(voice.tensionBloomMod) < 1.0e-9f)
+            voice.tensionBloomMod = 0.0f;
+    }
+    for (auto& loop : voice.loops)
+        loop.tensionDelayMod = clamp(voice.tensionBloomMod * loop.currentDelay,
+                                     -tensionBloomLimitSamples_, tensionBloomLimitSamples_);
 }
 
 float AculeleEngine::renderStringAxialForce(Voice& voice, int stringIndex) noexcept
 {
     auto& axial = voice.stringAxialForce;
-    const auto relaxBloom = [&] () noexcept
-    {
-        if (voice.tensionBloomMod != 0.0f)
-        {
-            voice.tensionBloomMod *= 0.96f;
-            if (math::Abs(voice.tensionBloomMod) < 1.0e-9f)
-                voice.tensionBloomMod = 0.0f;
-            for (auto& loop : voice.loops)
-                loop.tensionDelayMod = voice.tensionBloomMod * loop.currentDelay;
-        }
-        else
-        {
-            for (auto& loop : voice.loops)
-                loop.tensionDelayMod = 0.0f;
-        }
-    };
     const bool driven = voice.played;
-    if (!driven && !axial.ringing && voice.tensionBloomSav.IsSilent())
+    if (!driven && !axial.ringing)
     {
-        relaxBloom();
+        relaxTensionBloom(voice);
         return 0.0f;
     }
-    bool quietGated = false;
+    bool stretchEvaluated = false;
     if (driven)
     {
         // The stretch goes as the square of the string's motion, so once the
@@ -11337,7 +11389,6 @@ float AculeleEngine::renderStringAxialForce(Voice& voice, int stringIndex) noexc
         if (axial.countdown <= 0 && axial.drive < quietDrive * axial.drivePeak)
         {
             axial.rereference = true;
-            quietGated = true;
         }
         else if (axial.countdown <= 0)
         {
@@ -11359,14 +11410,40 @@ float AculeleEngine::renderStringAxialForce(Voice& voice, int stringIndex) noexc
                 stretch += static_cast<double>(period) * static_cast<double>(sum);
             }
             stretch *= static_cast<double>(axial.stretchScale);
+            if (performanceRealism_.twoWayTensionBloom && voice.tensionBloomScale > 0.0f)
+            {
+                // The string's mean tension is the stretch at one instant:
+                // the longitudinal displacement's own strain sums to zero
+                // between fixed ends, so the waves that carry the force to
+                // the saddle late do not delay it (applyTensionBloom).
+                double tension = stretch;
+                if (performanceRealism_.axialWaves)
+                {
+                    tension = 0.0;
+                    for (std::size_t loopIndex = 0; loopIndex < voice.loops.size(); ++loopIndex)
+                    {
+                        const auto& loop = voice.loops[loopIndex];
+                        const float period = loop.currentDelay;
+                        const float sum = axial.bloomGeometry[loopIndex].SlopeIntegral<filters::AxialReduction::Single>(
+                            loop.delay, loop.writeIndex, period, 0.0f, axial.stride, axial.validAge,
+                            bloomCellTables_[static_cast<std::size_t>(stringIndex)][loopIndex]);
+                        tension += static_cast<double>(period) * static_cast<double>(sum);
+                    }
+                    tension *= static_cast<double>(axial.stretchScale)
+                             * static_cast<double>(voice.tensionBloomWaveScale);
+                }
+                axial.bloomTension = math::IsFinite(tension) ? tension : 0.0;
+            }
             if (axial.rereference || !math::IsFinite(stretch))
             {
                 axial.lastStretch = math::IsFinite(stretch) ? stretch : 0.0;
                 axial.rereference = false;
+                voice.tensionBloomSeed = true;
             }
             axial.increment = static_cast<float>(stretch - axial.lastStretch);
             axial.lastStretch = stretch;
             axial.countdown = 1;
+            stretchEvaluated = true;
         }
         if (axial.validAge < (1 << 30))
             ++axial.validAge;
@@ -11381,47 +11458,9 @@ float AculeleEngine::renderStringAxialForce(Voice& voice, int stringIndex) noexc
     axial.ringing = true;
 
     if (performanceRealism_.twoWayTensionBloom && voice.tensionBloomScale > 0.0f)
-    {
-        // Audio-rate instantaneous transverse slope energy y_x^2 drives the
-        // passive 2*f0 SAV tension oscillator cleanly without depending on
-        // longitudinal round-trip differences (preserving StringAxialForce uniformity).
-        const double f0 = math::Sqrt(
-            std::max(static_cast<double>(voice.tensionNewtons), 1.0)
-            / std::max(static_cast<double>(stringLinearMass(
-                stringConstruction(parameters_, stringIndex))), 1.0e-7))
-            / (2.0 * std::max(static_cast<double>(voice.speakingLengthMetres), 0.10));
-        const double savFreq = std::clamp(2.0 * f0, 120.0,
-            std::min(3200.0, 0.22 * sampleRate_));
-        const double omega2 = (twoPi * savFreq) * (twoPi * savFreq);
-        const double slopeDrive = (driven && !quietGated && math::IsFinite(voice.instantSlopeEnergy))
-            ? std::clamp(static_cast<double>(voice.instantSlopeEnergy) * 0.0025 * omega2, 0.0, 25.0 * omega2)
-            : 0.0;
-        const double q = voice.tensionBloomSav.Step(slopeDrive);
-        // Zero-mean AC tension modulation scaled by EA / (2 T0 L^2) [reported]
-        // injects audio-rate Kirchhoff-Carrier wave steepening into 1.5-6 kHz.
-        const float rawRatio = clamp(0.0028f * voice.tensionBloomScale * static_cast<float>(q),
-                                     -0.006f, 0.006f);
-        voice.tensionBloomDc += (1.0f - tensionBloomDcPole_)
-                              * (rawRatio - voice.tensionBloomDc);
-        if (math::Abs(voice.tensionBloomDc) < 1.0e-20f)
-            voice.tensionBloomDc = 0.0f;
-        const float acRatio = clamp(rawRatio - voice.tensionBloomDc, -0.0025f, 0.0025f);
-        const float targetFrac = -acRatio;
-        const float maxFracStep = tensionBloomSlew_
-                                / std::max(voice.loops[0].currentDelay, 8.0f);
-        const float delta = clamp(targetFrac - voice.tensionBloomMod,
-                                  -maxFracStep, maxFracStep);
-        voice.tensionBloomMod += delta;
-        if (math::Abs(voice.tensionBloomMod) < 1.0e-9f
-            && voice.tensionBloomSav.IsSilent() && (quietGated || !driven))
-            voice.tensionBloomMod = 0.0f;
-        const float maxSamples = 0.09f * sampleRateRatio_;
-        for (auto& loop : voice.loops)
-            loop.tensionDelayMod = clamp(voice.tensionBloomMod * loop.currentDelay,
-                                         -maxSamples, maxSamples);
-    }
+        applyTensionBloom(voice, stretchEvaluated);
     else
-        relaxBloom();
+        relaxTensionBloom(voice);
 
     if (!driven)
     {
@@ -11432,9 +11471,7 @@ float AculeleEngine::renderStringAxialForce(Voice& voice, int stringIndex) noexc
         else if (++axial.quietSamples > axial.ringDelay + 2)
         {
             axial.clear();
-            voice.tensionBloomSav.Reset();
-            voice.tensionBloomDc = 0.0f;
-            relaxBloom();
+            relaxTensionBloom(voice);
             return 0.0f;
         }
     }
@@ -11523,8 +11560,6 @@ void AculeleEngine::finishVoice(Voice& voice, int stringIndex,
                                     * referenceRate * horizontalVelocity;
         const float rawEnergy = verticalSlope * verticalSlope
                               + horizontalSlope * horizontalSlope;
-        voice.instantSlopeEnergy = math::IsFinite(rawEnergy)
-            ? std::min(rawEnergy, 2500.0f) : 0.0f;
         if (math::BitsOf(voice.loops[0].currentDelay) != voice.observedSlopeDelay)
         {
             voice.observedSlopeAlpha = 1.0f - math::Exp(
@@ -12428,6 +12463,8 @@ void AculeleEngine::process(float* left, float* right, const OutputBuses& buses,
                     axialPiezoForce += piezoStringWeights_[static_cast<std::size_t>(string)] * force;
                 }
             }
+            else
+                relaxTensionBloom(voice);
             if (voice.repluckArrivals.remaining > 0)
             {
                 const auto arrivals = voice.repluckArrivals.process();

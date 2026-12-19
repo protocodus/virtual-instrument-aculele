@@ -1,7 +1,7 @@
 // Comprehensive physical-model verification for Aculele's 4 physical upgrades:
 //   C: ukuleleNeckWoodyAttack (FretboardAdmittance + early 0.5-1 kHz woody attack)
 //   D: ukuleleFleshSaddlePvdf (ContinuousPluckRelease Thumb + 22 deg + 1.5 g + PVDF ChargeAmp)
-//   E: twoWayTensionBloom (SAV Kirchhoff-Carrier two-way bloom, Nylon vs Fluorocarbon)
+//   E: twoWayTensionBloom (Kirchhoff-Carrier tension bloom, in phase with the stretch)
 //   F: studioMicNearField (Schoeps MK 4 / DPA 4006A + ProximityMotion + NearField)
 
 #include "DSP/AculeleEngine.h"
@@ -275,11 +275,21 @@ void testMechanismEBloomScalingAndPassivity()
                                                 / (hiPpA / std::max(loPpA, 1.0e-30)));
     const double bloomDeltaDb = 10.0 * std::log10((hiFfE / std::max(loFfE, 1.0e-30))
                                                 / (hiPpE / std::max(loPpE, 1.0e-30)));
-    std::printf("Mechanism E: ff rmsDiff=%.6g (pp rmsDiff=%.6g), ff-pp (>1.5k/<1.5k) ratio E=%+.2f dB vs A=%+.2f dB (excess=%+.2f dB)\n",
-                diffFf, diffPp, bloomDeltaDb, bloomDeltaA, bloomDeltaDb - bloomDeltaA);
+    const double relativeFf = diffFf / std::max(rmsFrames(ffA, 0, static_cast<int>(ffA.size() / 2)), 1.0e-30);
+    const double relativePp = diffPp / std::max(rmsFrames(ppA, 0, static_cast<int>(ppA.size() / 2)), 1.0e-30);
+    std::printf("Mechanism E: ff rmsDiff=%.6g (pp rmsDiff=%.6g), relative to the note ff=%.4g pp=%.4g, "
+                "ff-pp (>1.5k/<1.5k) ratio E=%+.2f dB vs A=%+.2f dB (excess=%+.2f dB)\n",
+                diffFf, diffPp, relativeFf, relativePp, bloomDeltaDb, bloomDeltaA, bloomDeltaDb - bloomDeltaA);
     expect(diffFf > 1.0e-4, "Mechanism E should measurably shape hard Fluorocarbon strums");
-    expect(bloomDeltaDb > 1.0 && bloomDeltaDb >= bloomDeltaA + 0.8,
-           "Mechanism E should deliver audible ff tension bloom above baseline A");
+    // The bloom is the string's Kirchhoff-Carrier tension, which goes as the
+    // square of its motion: relative to the note, a strum at velocity 1.0
+    // must change far more than one at 0.2. 1.0.0 asserted instead that the
+    // hard strum came out at least 0.8 dB brighter above 1.5 kHz than with
+    // the bloom off; that brightness was the energy its late resonator
+    // pumped into the string (Aculele.TensionBloomPassivity), and the
+    // in-phase bloom's sidebands need not raise that band.
+    expect(relativeFf > 10.0 * relativePp,
+           "Mechanism E should grow with the square of the string's motion");
 
     // 6-second continuous passivity check on held Fluorocarbon ff chord
     const auto longChord = renderNotes(fluoro, rE,
@@ -361,14 +371,17 @@ void testAdversarialAndMultiRateContracts()
     std::puts("Adversarial and multi-rate stability contracts passed");
 }
 
+// The owner chose candidate B, D + E + F, by ear. E is off since 1.0.1: no
+// formulation of it tried is passive (PerformanceRealism.h,
+// Docs/decisions.md 2026-12-19), so the default is D + F.
 void testDefaultCandidateIsDEF()
 {
     const aculele::PerformanceRealism def {};
     expect(!def.ukuleleNeckWoodyAttack
            && def.ukuleleFleshSaddlePvdf
-           && def.twoWayTensionBloom
+           && !def.twoWayTensionBloom
            && def.studioMicNearField,
-           "Default candidate PerformanceRealism must be D + E + F (C disabled)");
+           "Default candidate PerformanceRealism must be D + F (C and E disabled)");
 
     aculele::EngineParameters params;
     params.shape = aculele::BodyShape::Concert;
@@ -383,10 +396,10 @@ void testDefaultCandidateIsDEF()
     std::vector<float> busDefault, busDEF;
     const std::vector<std::pair<int, float>> notes { { 60, 0.85f }, { 64, 0.85f }, { 67, 0.85f } };
     const auto outDefault = renderNotes(params, def, notes, 0.25, 64, kRate, &busDefault);
-    const auto outDEF = renderNotes(params, realismFor(false, true, true, true), notes, 0.25, 64, kRate, &busDEF);
+    const auto outDEF = renderNotes(params, realismFor(false, true, false, true), notes, 0.25, 64, kRate, &busDEF);
     expect(rmsDiff(outDefault, outDEF) == 0.0 && rmsDiff(busDefault, busDEF) == 0.0,
-           "Default candidate engine must be bit-identical to D + E + F");
-    std::puts("Default candidate D + E + F identity contract passed");
+           "Default candidate engine must be bit-identical to D + F");
+    std::puts("Default candidate D + F identity contract passed");
 }
 } // namespace
 

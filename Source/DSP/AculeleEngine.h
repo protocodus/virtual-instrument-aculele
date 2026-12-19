@@ -35,7 +35,6 @@
 #include "ProtocodusDSP/Modal/ForceMomentBank.h"
 #include "ProtocodusDSP/Modal/FretboardAdmittance.h"
 #include "ProtocodusDSP/Pickups/ContinuousPluckRelease.h"
-#include "ProtocodusDSP/Physics/SavOscillator.h"
 #include "ProtocodusDSP/Reverbs/AcousticCaptureRoom.h"
 #include "ProtocodusDSP/Spatial/NearField.h"
 
@@ -1244,6 +1243,11 @@ private:
             float drive { 0.0f };
             float drivePeak { 0.0f };
             std::array<protocodus::dsp::filters::AxialStretch, 2> loopGeometry {};
+            // The tension bloom's stretch: the same integral at one instant,
+            // with no retardation (bloomGeometry), as the Kirchhoff-Carrier
+            // tension in newtons (applyTensionBloom).
+            std::array<protocodus::dsp::filters::AxialStretch, 2> bloomGeometry {};
+            double bloomTension { 0.0 };
             void lineRewritten() noexcept
             {
                 rereference = true;
@@ -1536,12 +1540,17 @@ private:
         // control update. Reuse it until the next Pick meets a new string
         // configuration; refreshing it must not reset a retained wave.
         VoiceConfigurationKey referencePickConfigurationKey {};
-        // Two-way Kirchhoff-Carrier nonlinear tension bloom state (Mechanism E).
-        float instantSlopeEnergy { 0.0f };
+        // The tension bloom (Mechanism E, applyTensionBloom): the factor
+        // that turns the axial force's stretch scale into the unretarded
+        // integral's newtons when longitudinal waves are on, the reciprocal
+        // static tension, the 18 Hz high-pass's mean, the loop's fractional
+        // length change, and whether the next stretch starts a new reference
+        // (the mean is then seeded from it).
+        float tensionBloomWaveScale { 0.0f };
         float tensionBloomScale { 0.0f };
         float tensionBloomDc { 0.0f };
         float tensionBloomMod { 0.0f };
-        protocodus::dsp::physics::SavNonlinearOscillator tensionBloomSav {};
+        bool tensionBloomSeed { true };
         StringAxialForce stringAxialForce {};
         std::array<float, maximumLegatoContactSamples + 1> legatoContactPulse {};
         std::array<float, maximumLegatoContactSamples + 1> tailLegatoContactPulse {};
@@ -1719,6 +1728,8 @@ private:
     void updateAttackPitch(Voice& voice, int stringIndex) noexcept;
     void designStringAxialForce(Voice& voice, int stringIndex) noexcept;
     float renderStringAxialForce(Voice& voice, int stringIndex) noexcept;
+    void applyTensionBloom(Voice& voice, bool stretchEvaluated) noexcept;
+    void relaxTensionBloom(Voice& voice) noexcept;
     float effectiveTouch(float velocity) const noexcept;
     // MPE channel pressure for this voice's own member channel, -1 with no
     // lower zone, no CC message received yet on that channel, or off a
@@ -2248,7 +2259,8 @@ private:
     std::array<FixedDerivative, stringCount> neckVelocityDerivatives_ {};
     float neckLeakPole_ { 0.995f };
     float tensionBloomDcPole_ { 0.995f };
-    float tensionBloomSlew_ { 0.25f };
+    float tensionBloomRelax_ { 0.96f };
+    float tensionBloomLimitSamples_ { 0.5f };
     std::array<protocodus::dsp::microphones::Microphone, 2> stereoMics_ {};
     protocodus::dsp::microphones::Microphone monoMicCapsule_ {};
     std::array<protocodus::dsp::microphones::ProximityMotion, 2> stereoProximity_ {};
@@ -2337,6 +2349,7 @@ private:
     // of the wave and can survive a string rewrite or a cleared voice.
     using AxialCellTable = protocodus::dsp::filters::AxialCellTable<64>;
     std::array<std::array<AxialCellTable, 2>, stringCount> axialCellTables_ {};
+    std::array<std::array<AxialCellTable, 2>, stringCount> bloomCellTables_ {};
     // writePickRelease's two released waves at every sample of the loop.
     DelayHistory<maximumDelaySamples> pickReleaseDisplacement_ {};
     DelayHistory<maximumDelaySamples> pickReleaseVelocity_ {};

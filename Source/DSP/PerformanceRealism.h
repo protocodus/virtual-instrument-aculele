@@ -156,11 +156,20 @@ struct PerformanceRealism
     // break angle, ~1.5 g ukulele bone saddle mass, and bonded PVDF film +
     // OPA1642 charge amplifier on the Piezo sensor path.
     bool ukuleleFleshSaddlePvdf { true };
-    // Mechanism E: two-way nonlinear transverse-axial string tension bloom
-    // coupling Kirchhoff-Carrier stretch reciprocally into loop stiffness via
-    // power-balanced SAV dynamics (SavNonlinearOscillator) scaled to nylon vs
-    // fluorocarbon EA / (2 T0 L^2).
-    bool twoWayTensionBloom { true };
+    // Mechanism E: the tension bloom. The string's Kirchhoff-Carrier tension,
+    // its stretch at each instant with the mean removed, shortens and
+    // lengthens its loop in phase with that stretch, so a hard stroke's
+    // partials gather sidebands (AculeleEngine::applyTensionBloom).
+    // Off by default, because it is not passive. Switched on, a decoupled G4
+    // on the Concert's or the Soprano's fluorocarbon string, Pick, velocity
+    // 127, gains 0.4-3.6 dB within a 25 ms window at 44.1-96 kHz, and the
+    // Soprano Thumb preset's loudest chords on Pick grow until the loop's
+    // bound and read +3.1 VU (Docs/decisions.md, 2026-12-19). The likely
+    // cause: the modulation acts at the loop's one read, so the energy that
+    // partial pairs exchange through the stretch has no reciprocal term to
+    // balance it, as it has in the continuous string. 1.0.0's form, a
+    // resonator answering a quarter-cycle late, was not passive either.
+    bool twoWayTensionBloom { false };
     // Mechanism F: studio condenser microphone capsules (Schoeps CMC 6 MK 4
     // stereo pair, DPA 4006A mono omni), relative cardioid proximity shelf
     // (ProximityMotion), and close-range rigid-sphere near-field diffraction

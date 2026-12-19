@@ -336,6 +336,55 @@ void testMechanismFMicCapsulesAndPiezoIsolation()
     expect(rmsDiff(pA, pF) == 0.0, "Mechanism F must leave CaptureType::Piezo bit-identical");
 }
 
+// The microphones observe the body and room; they do not keep the instrument
+// awake. A chord let go reaches the idle flush, and a host can suspend, on the
+// same block with F on as with F off (before 1.0.1, 3.0-5.2 s later on the
+// factory demos, held up by a capsule tail ~200 dB under the chord), and from
+// there F on puts out exact zeros.
+void testMechanismFSleepsWithTheInstrument()
+{
+    constexpr int block = 256;
+    const auto firstSuspend = [] (bool f, bool& silentAfter)
+    {
+        auto engine = std::make_unique<aculele::AculeleEngine>();
+        const auto params = aculele::engineParameters(aculele::factoryPresets[0]);
+        engine->setPerformanceRealism(realismFor(false, true, false, f));
+        engine->setParameters(params);
+        engine->prepare(kRate, block);
+        engine->setParameters(params);
+        for (const int note : { 67, 60, 64, 69 })
+            engine->noteOn(note, 0.8f);
+        std::vector<float> l(block), r(block);
+        const long letGo = static_cast<long>(0.5 * kRate);
+        const long limit = static_cast<long>(40.0 * kRate);
+        long suspendedAt = -1;
+        silentAfter = true;
+        for (long pos = 0; pos < limit; pos += block)
+        {
+            if (pos == letGo / block * block)
+                engine->allNotesOff();
+            engine->process(l.data(), r.data(), block);
+            bool silent = true;
+            for (int i = 0; i < block; ++i)
+                silent = silent && l[static_cast<std::size_t>(i)] == 0.0f
+                                && r[static_cast<std::size_t>(i)] == 0.0f;
+            if (suspendedAt >= 0)
+                silentAfter = silentAfter && silent;
+            else if (silent && engine->suspend())
+                suspendedAt = pos + block;
+        }
+        return suspendedAt;
+    };
+    bool silentOff = false, silentOn = false;
+    const long off = firstSuspend(false, silentOff);
+    const long on = firstSuspend(true, silentOn);
+    std::printf("Mechanism F idle: suspended at %.3f s with F off, %.3f s with F on\n",
+                static_cast<double>(off) / kRate, static_cast<double>(on) / kRate);
+    expect(off > 0 && on == off,
+           "Mechanism F must let the instrument reach idle on the block it would without it");
+    expect(silentOff && silentOn, "A suspended instrument must stay exactly silent");
+}
+
 void testAdversarialAndMultiRateContracts()
 {
     for (double rate : { 8000.0, 44100.0, 48000.0, 96000.0, 192000.0 })
@@ -409,6 +458,7 @@ int main()
     testMechanismDThumbVsFingerAndPiezo();
     testMechanismEBloomScalingAndPassivity();
     testMechanismFMicCapsulesAndPiezoIsolation();
+    testMechanismFSleepsWithTheInstrument();
     testAdversarialAndMultiRateContracts();
     testDefaultCandidateIsDEF();
     if (gFailures == 0)

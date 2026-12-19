@@ -13088,7 +13088,14 @@ void AculeleEngine::process(float* left, float* right, const OutputBuses& buses,
                 const float capsulePeak = std::max(
                     std::max(math::Abs(capsuleLeft), math::Abs(capsuleRight)),
                     math::Abs(capsuleMono));
-                idlePeak = std::max(idlePeak, capsulePeak);
+                // The capsules stay out of the idle test. They are linear
+                // filters of the body and room signals, which the test
+                // already holds under its floor, and their inputs carry the
+                // radiation reference (25-50 times the body), so holding the
+                // capsules to that same floor kept a struck chord awake 3.5-6 s
+                // longer than with the microphones off, on a tail about 200 dB
+                // under a played note. The flush clears them (resetSoundState)
+                // on the sample it would without them.
                 if (body.left == 0.0f && body.right == 0.0f && body.upper == 0.0f
                     && !room_.active && roomAmount_ == 0.0f
                     && capsulePeak < 1.0e-12f)

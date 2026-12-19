@@ -5022,6 +5022,19 @@ void AculeleEngine::prepareDispersion() noexcept
         dispersionMadeSlots_ = 0;
         preparingDispersion_ = false;
     }
+    else if (dispersionReady_ && !preparingDispersion_)
+    {
+        // Ready, with the generation and reference it was made for. A slot's
+        // arguments read only what moves one of those - the tuning, strings,
+        // Shape and String Age, master tune, the physical calibration and
+        // the rate - so the check below would find it made and complete, as
+        // every slot of a ready engine is, and only move on to the next. Do
+        // just that, without designing its loss filters again (about 4% of
+        // a steady block).
+        preparedDispersionSlot_ = (preparedDispersionSlot_ + 1)
+            % preparedDispersionCount;
+        return;
+    }
     auto& progress = preparingDispersionProgress_;
     const auto keep = [this] (const std::array<double, 13>& arguments,
                               const DispersionCalibration& calibration,

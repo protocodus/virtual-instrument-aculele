@@ -5,6 +5,22 @@ the repository's `CLAUDE.md`, and the owner's product decisions. A choice made
 by ear is recorded as made by ear, never written up as though a measurement
 had settled it; an entry settled by a measurement says so and quotes it.
 
+## 2026-12-19 — the tension bloom: candidate C chosen by the standing rule, then shipped off because it is not passive, 1.0.1 (owner's ear verdict pending)
+
+**What was decided.** Whether Mechanism E, the string's tension bloom (`PerformanceRealism::twoWayTensionBloom`), ships, and in which form. The owner chose candidate B (mechanisms D + E + F) by ear after 1.0.0, as commit `5564789` records; that choice has no entry of its own here. A release audit then measured that 1.0.0's E adds energy to the string: with the bridge decoupled, a G4 on the Tenor's fluorocarbon string, Pick, velocity 127, rose 0.13-0.30 dB within a 25 ms window at 44.1-96 kHz, where without the bloom it falls at least 0.21 dB in every window (`Aculele.TensionBloomPassivity`).
+
+**Letters.** Set `set-2026-12-19-tension-bloom`, kept outside the checkout with its `key.md`, not committed; level-matched on whole-file RMS to A:
+
+- **A**: 1.0.0 as shipped (`f2b8777`): E as a resonator tuned to twice the fundamental, driven by the bridge slope; it answers a quarter-cycle late and pumps the string.
+- **B**: 1.0.1 as it ships: E off.
+- **C**: 1.0.1 with E on: the string's Kirchhoff-Carrier tension at each instant, applied to the loop's length in phase.
+
+**Choice.** On 2026-12-19 the coordinator of the release pass chose **C** under the standing rule that a listening test's candidate wins over the baseline unless the owner says otherwise. The owner has not listened to this set; the owner's ear verdict is pending.
+
+**What the measurements then decided.** C was implemented in the engine and measured before it shipped. It is not passive either: decoupled, a G4 on the Concert's or the Soprano's fluorocarbon string, Pick, velocity 127, rises 0.4-3.6 dB within a 25 ms window at 44.1-96 kHz, and on the Soprano Thumb preset, Pick, the loudest chords grow until the loop's bound and read +3.1 VU, which fails `Aculele.Levels` (the limit is -1 VU). A third form, the saddle's retarded stretch in place of the mean, grew a Soprano Thumb G4 at 44.1 kHz without bound. So E ships **off**, and 1.0.1 sounds as **B**. This part is settled by those measurements, not by ear. The C code remains, switched off, for a later passive form.
+
+**What it licensed.** The default is D + F. The levels pinned for candidate B were kept: with E off every preset reads within 0.2 dB of -9 VU and `Aculele.Levels` passes. Against A, the seven demos change by -0.24 to +0.25 dB in level and lose 0.17-1.57 dB of their 1.5-6 kHz power against their 0.15-1.5 kHz power; the Tenor G4 loses 7.4 dB of it over its first 0.35 s. If the owner prefers A or C by ear, neither can ship as it stands: each adds energy to the string.
+
 ## 2026-12-08 — pick bending compliance and double-precision waveguide filters, 0.4.74 (A/B/C set; adopted under the owner's standing rule, shipped subset not yet heard)
 
 **What was decided.** Whether to ship physical-modeling refinements ported from Acustra and Aculyre on top of `0.4.73`. Candidate **C** in the A/B/C listening set originally combined four changes (`PickBendingProfile`, `PolarizationRotation`, `FingerContact`, and `double`-precision waveguide filters). Following `CLAUDE.md`'s constant-sourcing limit (arbitrary or unmeasured constants do not ship), `PolarizationRotation` (`0.0018 * saddleLeverArm`) and `FingerContact` (unmeasured `2.15` / `0.056` / `0.010` hold durations) were withheld, and only the physics-derived, zero-arbitrary-constant changes ship in `0.4.74`:

@@ -27,6 +27,7 @@ One demo per factory preset, all seven, each phrase written for what its preset 
 - Carries the changes made after 1.0.0 that had no entry here. Under `PerformanceRealism` the default is candidate B: the flesh Thumb release, a 22° ukulele break angle, a 1.5 g ukulele saddle and a bonded PVDF film on a charge amplifier for the piezo (`ukuleleFleshSaddlePvdf`); the string's tension bloom (`twoWayTensionBloom`); and studio condenser capsules, proximity and near-field cues on the microphones (`studioMicNearField`). The neck and woody-attack mechanism (`ukuleleNeckWoodyAttack`) is built but off. The levels were re-pinned for that default.
 - G-1 toggles the same sustain as D#0, and holding G#-1 lays the hand on all four strings, damping what rings and every stroke played under it.
 - All Notes Off (CC123 and the channel-mode messages) and All Sound Off (CC120) now let go of a held G#-1 and F0, as they let go of held notes. A host that stopped its transport with either key down left the instrument choked or chucked until the key was pressed again (`Aculele.HandGestures`).
+- With Gather Chords on, a note sent after G♯-1 came up is no longer pulled into the chord before it, where the still-lowered damping hand choked it (`Aculele.HandGestures`).
 
 ### 1.0.0 — 2026-12-18 — 1.0.0 release, ProtocodusDSP 58bc6e2 (v0.105.0+HEAD) pin & verification matrices
 

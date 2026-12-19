@@ -1270,6 +1270,11 @@ void Performer::gatherChord(int first) noexcept
         // when another MIDI channel sent the mute.
         if (status == 0x90u && note == keyswitchMuteStrings && (held.bytes[2] & 0x7fu) != 0)
             return;
+        // Nor across either edge of G#-1, on any channel: the damping hand
+        // decides whether a stroke rings, and a note pulled ahead of its
+        // key-up would sound while the hand is still down and be choked.
+        if ((status == 0x90u || status == 0x80u) && note == keyswitchDamp)
+            return;
         if (static_cast<int>(held.bytes[0] & 0x0fu) + 1 != channel)
             continue;
         // A keyswitch is never part of a chord: it comes due on its own,

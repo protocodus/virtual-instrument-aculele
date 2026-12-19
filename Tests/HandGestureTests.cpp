@@ -283,6 +283,30 @@ void heldKeyswitchesEndWithAllNotesOff()
               "a chord after All Notes/Sound Off stayed choked");
     }
 }
+
+// G#-1 changes whether a stroke rings, so Gather Chords must not pull a note
+// across its key-up: a note sent after the damping hand lifts would sound
+// with the chord while the hand is still down and be choked. The key-up and
+// the note sit inside the 30 ms window, a block or more after the chord's
+// first key, so the chord comes due before the key-up does. (Its key-down
+// damps everything ringing, a note pulled ahead of it included.)
+void dampEdgesEndGatheredChords()
+{
+    // Each check against the same note played alone with gathering on.
+    auto reference = prepare();
+    reference->setGatherChords(true);
+    const auto alone = render(*reference, { { 700, 0x90, 67, 100 } }, 12000);
+    const double ringing = rms(alone.left, 7200, 12000);
+    check(ringing > 1.0e-3, "the reference G4 did not ring");
+
+    auto lifted = prepare();
+    lifted->setGatherChords(true);
+    const auto afterLift = render(*lifted, {
+        { 0, 0x90, Performer::keyswitchDamp, 100 }, { 0, 0x90, 60, 100 },
+        { 600, 0x80, Performer::keyswitchDamp, 64 }, { 700, 0x90, 67, 100 } }, 12000);
+    check(!lifted->isHoldingDamp() && rms(afterLift.left, 7200, 12000) > ringing * 0.3,
+          "a note sent after G#-1 lifted was gathered ahead of the lift and choked");
+}
 } // namespace
 
 int main()
@@ -293,5 +317,6 @@ int main()
     scheduledNotes();
     universalSustainAndDamp();
     heldKeyswitchesEndWithAllNotesOff();
+    dampEdgesEndGatheredChords();
     return failures == 0 ? 0 : 1;
 }

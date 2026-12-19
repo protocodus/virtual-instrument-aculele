@@ -11350,6 +11350,12 @@ void AculeleEngine::applyTensionBloom(Voice& voice, bool stretchEvaluated) noexc
 void AculeleEngine::relaxTensionBloom(Voice& voice) noexcept
 {
     voice.tensionBloomSeed = true;
+    // With the bloom off, or relaxed to rest, the loops already hold a zero
+    // change, which is all the stores below would write: E off costs this
+    // test and nothing more per string and sample.
+    if (voice.tensionBloomMod == 0.0f && voice.loops[0].tensionDelayMod == 0.0f
+        && voice.loops[1].tensionDelayMod == 0.0f)
+        return;
     if (voice.tensionBloomMod != 0.0f)
     {
         voice.tensionBloomMod *= tensionBloomRelax_;
